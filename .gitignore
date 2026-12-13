@@ -1,7 +1,6 @@
 # Build artifacts
 /bin/
 /dist/
-/server/web/dist/
 /server/web/node_modules/
 *.exe
 *.test
@@ -21,3 +20,6 @@
 # OS
 .DS_Store
 Thumbs.db
+
+# Local benchmark run data (never commit: contains generated keys)
+/bench-run-data/
