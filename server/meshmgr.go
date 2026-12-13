@@ -224,60 +224,73 @@ func (m *MeshManager) SetACLs(acls []config.MeshACLRule) error {
 		}
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	st, err := m.load()
 	if err != nil {
+		m.mu.Unlock()
 		return err
 	}
 	st.ACLs = acls
-	if err := m.save(st); err != nil {
+	err = m.save(st)
+	m.mu.Unlock()
+	if err != nil {
 		return err
 	}
 	return m.pushMembers()
 }
 
 // Join adds a device to the network with a fresh virtual IP.
+//
+// The config push runs AFTER releasing m.mu: PushConfig ends in Render,
+// which takes the same mutex — pushing while holding it deadlocks every
+// mesh API call (found on the real deployment via a goroutine dump).
 func (m *MeshManager) Join(deviceID string) (string, error) {
 	if _, err := m.srv.st.GetDevice(deviceID); err != nil {
 		return "", errors.New("mesh: unknown device")
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	st, err := m.load()
 	if err != nil {
+		m.mu.Unlock()
 		return "", err
 	}
 	if ip, ok := st.Assign[deviceID]; ok {
+		m.mu.Unlock()
 		return ip, nil
 	}
 	ip, err := allocateIP(st)
 	if err != nil {
+		m.mu.Unlock()
 		return "", err
 	}
 	st.Assign[deviceID] = ip
-	if err := m.save(st); err != nil {
+	err = m.save(st)
+	m.mu.Unlock()
+	if err != nil {
 		return "", err
 	}
-	if err := m.pushMembersLocked(); err != nil {
+	if err := m.pushMembers(); err != nil {
 		return ip, err
 	}
 	return ip, nil
 }
 
-// Leave removes a device and frees its address.
+// Leave removes a device and frees its address. Like Join, the push
+// runs after the lock is released.
 func (m *MeshManager) Leave(deviceID string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	st, err := m.load()
 	if err != nil {
+		m.mu.Unlock()
 		return err
 	}
 	delete(st.Assign, deviceID)
 	delete(st.Routes, deviceID)
-	if err := m.save(st); err != nil {
+	err = m.save(st)
+	m.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	return m.pushMembersLocked()
+	return m.pushMembers()
 }
 
 // SetRoutes updates the subnets a member advertises (gateway mode).
@@ -293,15 +306,16 @@ func (m *MeshManager) SetRoutes(deviceID string, subnets []string) error {
 		parsed = append(parsed, n)
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	st, err := m.load()
 	if err != nil {
+		m.mu.Unlock()
 		return err
 	}
 	// The virtual network itself is never routable as a LAN prefix.
 	if _, virtual, cerr := net.ParseCIDR(st.CIDR); cerr == nil && virtual != nil {
 		for _, p := range parsed {
 			if netEqualOrOverlap(p, virtual) {
+				m.mu.Unlock()
 				return errors.New("mesh: subnet overlaps the virtual network range")
 			}
 		}
@@ -317,16 +331,19 @@ func (m *MeshManager) SetRoutes(deviceID string, subnets []string) error {
 			}
 			for _, p := range parsed {
 				if netEqualOrOverlap(p, n) {
+					m.mu.Unlock()
 					return fmt.Errorf("mesh: subnet overlaps %s already advertised by %s", s, other)
 				}
 			}
 		}
 	}
 	st.Routes[deviceID] = subnets
-	if err := m.save(st); err != nil {
+	err = m.save(st)
+	m.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	return m.pushMembersLocked()
+	return m.pushMembers()
 }
 
 // Render produces the MeshSpec section of a device configuration.
@@ -368,19 +385,24 @@ func (m *MeshManager) Render(deviceID string) *config.MeshSpec {
 }
 
 // pushMembers re-renders and pushes configs for all member devices.
+//
+// The member list is snapshotted under the lock, but the pushes run
+// WITHOUT it: PushConfig ends in Render, which takes m.mu — pushing
+// under the lock deadlocks every mesh API call.
 func (m *MeshManager) pushMembers() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.pushMembersLocked()
-}
-
-func (m *MeshManager) pushMembersLocked() error {
 	st, err := m.load()
 	if err != nil {
+		m.mu.Unlock()
 		return err
 	}
-	var firstErr error
+	ids := make([]string, 0, len(st.Assign))
 	for id := range st.Assign {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	var firstErr error
+	for _, id := range ids {
 		if _, err := m.srv.PushConfig(id); err != nil && firstErr == nil {
 			firstErr = err
 		}
