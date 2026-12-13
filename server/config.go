@@ -57,6 +57,10 @@ type ServerConfig struct {
 	// HTTPS front door (wildcards, custom CAs). Overrides ACME.
 	VhostTLSCert string `toml:"vhost_tls_cert,omitempty"`
 	VhostTLSKey  string `toml:"vhost_tls_key,omitempty"`
+	// MemoryLimitMB sets a Go soft memory limit for the server process
+	// (0 = Go default). Useful on small VPS where the pure-Go SQLite
+	// driver's baseline should stay bounded.
+	MemoryLimitMB int `toml:"memory_limit_mb,omitempty"`
 }
 
 // ConePort derives the full-cone test echo port from PunchPort.

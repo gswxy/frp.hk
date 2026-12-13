@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 
 	"github.com/gswxy/frp.hk/internal/service"
@@ -69,6 +70,12 @@ func cmdRun(log *slog.Logger) error {
 	cfg, cfgPath, dataDir, err := loadServerConfig()
 	if err != nil {
 		return err
+	}
+	// Optional soft memory ceiling for small hosts (pure-Go SQLite has a
+	// non-trivial baseline; the limit keeps RSS bounded without hard
+	// failing allocations).
+	if cfg.Server.MemoryLimitMB > 0 {
+		debug.SetMemoryLimit(int64(cfg.Server.MemoryLimitMB) << 20)
 	}
 	if lvl := cfg.Log.Level; lvl == "debug" {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))

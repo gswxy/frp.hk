@@ -289,6 +289,8 @@ func (m *peerManager) startDirect(ctx context.Context, g *protocol.PeerGrant) {
 		"remote", fmt.Sprint(res.RemoteUDP), "rtt_ms", l.rttMs.Load())
 
 	go m.drainDirect(lctx2, l)
+	// Provider side: inbound QUIC streams from this peer (stcp direct).
+	go m.acceptStreamsFrom(lctx2, l)
 	if sink != nil && g.Purpose == "mesh" {
 		sink(g.PeerID, &quicPeerConn{link: l})
 	}

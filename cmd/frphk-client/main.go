@@ -155,6 +155,8 @@ func cmdEnroll(log *slog.Logger, args []string) error {
 		fingerprint string
 		name        string
 		stateDir    string
+		p2p         bool
+		transport   string
 	}{stateDir: defaultStateDir()}
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -183,15 +185,24 @@ func cmdEnroll(log *slog.Logger, args []string) error {
 			if i < len(args) {
 				opts.stateDir = args[i]
 			}
+		case "--p2p":
+			opts.p2p = true
+		case "--transport":
+			i++
+			if i < len(args) {
+				opts.transport = args[i]
+			}
 		}
 	}
 	if err := os.MkdirAll(opts.stateDir, 0o700); err != nil {
 		return err
 	}
 	cfg := client.ClientConfig{
-		Server:   opts.server,
-		StateDir: opts.stateDir,
-		Name:     opts.name,
+		Server:    opts.server,
+		StateDir:  opts.stateDir,
+		Name:      opts.name,
+		P2P:       opts.p2p,
+		Transport: opts.transport,
 	}
 	c, err := client.New(cfg, log)
 	if err != nil {

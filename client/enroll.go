@@ -96,6 +96,10 @@ func (c *Client) Enroll(ctx context.Context, server, token, fingerprint, name st
 	c.cfg.Server = server
 	c.cfg.Fingerprint = reply.Fingerprint
 	c.cfg.Name = name
+	// Transport/p2p preferences come from the CLI and persist verbatim.
+	if c.cfg.Transport != "" && c.cfg.Transport != "tcp" && c.cfg.Transport != "quic" {
+		c.cfg.Transport = "tcp"
+	}
 	if err := c.saveState(); err != nil {
 		return err
 	}
