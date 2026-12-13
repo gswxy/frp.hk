@@ -6,7 +6,6 @@ package limiter
 import (
 	"context"
 	"io"
-	"time"
 
 	"golang.org/x/time/rate"
 )
@@ -92,5 +91,3 @@ func (lw *limitedWriter) Write(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
-
-var _ = time.Second

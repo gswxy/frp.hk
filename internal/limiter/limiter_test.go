@@ -15,26 +15,26 @@ func TestUnlimited(t *testing.T) {
 }
 
 func TestWriterThrottle(t *testing.T) {
-	l := New(8) // 8 Mbps = 1 MB/s
+	l := New(8) // 8 Mbps = 1 MiB/s; burst allowance is 256 KiB
 	var buf bytes.Buffer
 	w := l.Writer(&buf)
-	payload := make([]byte, 512*1024) // 512 KiB at 1 MiB/s ⇒ ~0.5s
+	payload := make([]byte, 2<<20)
 	start := time.Now()
 	if _, err := w.Write(payload); err != nil {
 		t.Fatal(err)
 	}
 	elapsed := time.Since(start)
-	if elapsed < 400*time.Millisecond {
-		t.Fatalf("512KiB at 8Mbps wrote in %v; limiter not enforced", elapsed)
+	if elapsed < 1200*time.Millisecond {
+		t.Fatalf("2MiB at 8Mbps wrote in %v; limiter not enforced", elapsed)
 	}
 	if elapsed > 5*time.Second {
-		t.Fatalf("512KiB took %v; limiter absurdly slow", elapsed)
+		t.Fatalf("2MiB took %v; limiter absurdly slow", elapsed)
 	}
 }
 
 func TestReaderThrottle(t *testing.T) {
-	l := New(16) // 2 MiB/s
-	payload := make([]byte, 256*1024)
+	l := New(16) // 2 MiB/s; burst allowance is 512 KiB
+	payload := make([]byte, 2<<20)
 	r := l.Reader(bytes.NewReader(payload))
 	start := time.Now()
 	n, err := io.Copy(io.Discard, r)
@@ -45,7 +45,10 @@ func TestReaderThrottle(t *testing.T) {
 	if n != int64(len(payload)) {
 		t.Fatalf("short read: %d", n)
 	}
-	if elapsed < 120*time.Millisecond {
-		t.Fatalf("256KiB at 16Mbps read in %v; limiter not enforced", elapsed)
+	if elapsed < 600*time.Millisecond {
+		t.Fatalf("2MiB at 16Mbps read in %v; limiter not enforced", elapsed)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("2MiB took %v; limiter absurdly slow", elapsed)
 	}
 }

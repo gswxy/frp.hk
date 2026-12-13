@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 )
 
@@ -445,5 +444,3 @@ func (s *sqliteDB) PurgeSessions() error {
 	_, err := s.db.Exec(`DELETE FROM sessions WHERE expires_at < unixepoch()`)
 	return err
 }
-
-var _ = fmt.Sprintf

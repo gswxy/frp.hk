@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -1006,4 +1005,3 @@ func sha256Hex(s string) string {
 }
 
 // slog alias keeps api handlers short when logging request context.
-var _ = slog.Default

@@ -2,8 +2,6 @@
 
 package store
 
-import "fmt"
-
 // Open selects the SQLite-backed store (the default on every platform the
 // pure-Go driver supports).
 func Open(path string) (Store, error) {
@@ -13,5 +11,3 @@ func Open(path string) (Store, error) {
 	}
 	return db, nil
 }
-
-var _ = fmt.Sprintf
