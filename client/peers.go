@@ -24,12 +24,12 @@ import (
 // reporting. One manager serves both consumers (private access and the
 // mesh), sharing the authorization and transport machinery.
 type peerManager struct {
-	c    *Client
-	mu   sync.Mutex
-	links map[string]*peerLink // peerID → link
-	want  map[string]string    // peerID → purpose being established
-	allow map[string]*allowEntry // grantID → provider-side allowlist entry
-	punchMu sync.Mutex            // one punch at a time (shared socket)
+	c       *Client
+	mu      sync.Mutex
+	links   map[string]*peerLink   // peerID → link
+	want    map[string]string      // peerID → purpose being established
+	allow   map[string]*allowEntry // grantID → provider-side allowlist entry
+	punchMu sync.Mutex             // one punch at a time (shared socket)
 	// meshSink receives established links for the mesh engine.
 	meshSink func(peerID string, conn mesh.PeerConn)
 	stopped  atomic.Bool
@@ -207,6 +207,21 @@ func (m *peerManager) forgetWant(peerID string) {
 func (m *peerManager) HandleGrant(ctx context.Context, sess transport.Link, g *protocol.PeerGrant) {
 	if g == nil {
 		return
+	}
+	// A healthy mesh link already serves this peer: ignore redundant
+	// grants ( renegotiations, the peer's self-heal) instead of re-running
+	// the punch dance — a fresh punch reuses the shared UDP socket and
+	// would kill a live direct QUIC link, dropping both sides back to
+	// relay mid-traffic.
+	if g.Purpose == "mesh" {
+		m.mu.Lock()
+		l := m.links[g.PeerID]
+		healthy := l != nil && l.purpose == "mesh" && l.Healthy()
+		m.mu.Unlock()
+		if healthy {
+			m.forgetWant(g.PeerID)
+			return
+		}
 	}
 	// Provider-side allowlist for inbound direct streams.
 	if g.Purpose == "stcp" && g.AppID != "" {
@@ -434,6 +449,17 @@ func (m *peerManager) linkDown(l *peerLink, reason string) {
 	m.c.log.Info("peer link down", "peer", l.peerID, "reason", reason)
 	if m.c.mesh != nil {
 		m.c.mesh.PeerLinkDown(l.peerID)
+		// Mesh links self-heal: re-request instead of staying dark until
+		// the next config push. RequestLink is a no-op while a healthy
+		// link exists.
+		if l.purpose == "mesh" && !m.stopped.Load() {
+			go func() {
+				time.Sleep(2 * time.Second)
+				if m.c.mesh.Active() {
+					m.RequestLink(context.Background(), l.peerID, "mesh", "")
+				}
+			}()
+		}
 	}
 }
 
@@ -473,7 +499,10 @@ func (m *peerManager) pingLoop(ctx context.Context) {
 
 // qstreamConn adapts *quic.Stream to net.Conn. Close() fully closes both
 // directions (Close alone only sends the FIN on the send side).
-type qstreamConn struct{ *quic.Stream; l *peerLink }
+type qstreamConn struct {
+	*quic.Stream
+	l *peerLink
+}
 
 func (q qstreamConn) LocalAddr() net.Addr  { return q.l.conn.LocalAddr() }
 func (q qstreamConn) RemoteAddr() net.Addr { return q.l.conn.RemoteAddr() }
@@ -585,9 +614,9 @@ func (c *quicPeerConn) SendPacket(packet []byte) error {
 	c.link.bytesOut.Add(int64(len(packet)))
 	return c.link.conn.SendDatagram(packet)
 }
-func (c *quicPeerConn) Healthy() bool   { return c.link.Healthy() }
-func (c *quicPeerConn) Path() string    { return "direct" }
-func (c *quicPeerConn) Close() error    { return c.link.conn.CloseWithError(0, "mesh close") }
+func (c *quicPeerConn) Healthy() bool { return c.link.Healthy() }
+func (c *quicPeerConn) Path() string  { return "direct" }
+func (c *quicPeerConn) Close() error  { return c.link.conn.CloseWithError(0, "mesh close") }
 
 // relayPeerConn carries mesh packets over the server relay stream.
 type relayPeerConn struct{ link *peerLink }

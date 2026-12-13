@@ -424,10 +424,11 @@ func (s *Server) serveDeviceSession(sess transport.Link, device *store.Device, r
 				return err
 			}
 			ds.SetAppliedVersion(ack.Version)
-			if !ack.OK {
-				for _, e := range ack.Errors {
-					s.log.Warn("config apply failed", "device", device.ID, "app", e.ID, "code", e.Code, "detail", e.Message)
-				}
+			// Per-app errors ride on an OK ack too (the rest of the
+			// document applied); surface them or a broken mesh/visitor
+			// stays invisible.
+			for _, e := range ack.Errors {
+				s.log.Warn("config apply error", "device", device.ID, "app", e.ID, "code", e.Code, "detail", e.Message)
 			}
 		case protocol.TypeStatusReport:
 			var rep protocol.StatusReport

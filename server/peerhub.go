@@ -1,9 +1,11 @@
 package server
 
 import (
+	"fmt"
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gswxy/frp.hk/internal/config"
@@ -21,23 +23,36 @@ type PeerHub struct {
 
 	mu     sync.Mutex
 	relays map[string]*relayBridge // RelayID → bridge state
+	pairs  map[string]*relayBridge // device-pair key → live bridge (newest wins)
 	grants map[string]*activeGrant // GrantID → grant (observability + expiry)
 }
 
 // activeGrant is one live coordination decision.
 type activeGrant struct {
-	a, b     string // device ids
-	purpose  string
-	appID    string
-	expires  time.Time
+	a, b    string // device ids
+	purpose string
+	appID   string
+	expires time.Time
 }
 
 // relayBridge matches the two device-side streams of one relayed path.
 type relayBridge struct {
-	relayID  string
-	first    net.Conn
-	firstDev string
-	created  time.Time
+	relayID   string
+	first     net.Conn
+	firstDev  string
+	second    net.Conn // set when paired; both closed on supersede
+	secondDev string
+	created   time.Time
+}
+
+// close tears a bridge down (superseded by a newer path).
+func (br *relayBridge) close() {
+	if br.first != nil {
+		_ = br.first.Close()
+	}
+	if br.second != nil {
+		_ = br.second.Close()
+	}
 }
 
 // NewPeerHub creates the hub.
@@ -46,6 +61,7 @@ func NewPeerHub(s *Server) *PeerHub {
 		srv:    s,
 		log:    s.log,
 		relays: map[string]*relayBridge{},
+		pairs:  map[string]*relayBridge{},
 		grants: map[string]*activeGrant{},
 	}
 }
@@ -64,11 +80,11 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 
 	deny := func(reason string) {
 		h.sendGrant(ds, &protocol.PeerGrant{
-			GrantID:  "g-" + util.RandomID(8),
-			PeerID:   req.PeerID,
-			Purpose:  req.Purpose,
-			Mode:     "deny",
-			Reason:   reason,
+			GrantID:   "g-" + util.RandomID(8),
+			PeerID:    req.PeerID,
+			Purpose:   req.Purpose,
+			Mode:      "deny",
+			Reason:    reason,
 			ExpiresAt: time.Now().Add(grantTTL).Unix(),
 		})
 	}
@@ -273,16 +289,67 @@ func (h *PeerHub) AttachRelay(deviceID string, relayID string, stream net.Conn) 
 		return
 	}
 	delete(h.relays, relayID)
-	h.mu.Unlock()
 
 	if br.firstDev == deviceID {
+		h.mu.Unlock()
 		// Both streams from the same device: refuse rather than loop.
 		_ = br.first.Close()
 		_ = stream.Close()
 		return
 	}
-	pipePair(br.first, stream)
+
+	// Renegotiations (link churn, re-applied configs) create fresh relay
+	// IDs; a live bridge for the same device pair is superseded so
+	// exactly one path carries traffic and stale half-open bridges
+	// cannot loop or leak.
+	pairKey := pairKey(br.firstDev, deviceID)
+	if old := h.pairs[pairKey]; old != nil && old != br {
+		delete(h.pairs, pairKey)
+		old.close()
+		h.log.Info("peer relay superseded", "old", old.relayID, "new", relayID, "devices", br.firstDev+"/"+deviceID)
+	}
+	br.second = stream
+	br.secondDev = deviceID
+	h.pairs[pairKey] = br
+	h.mu.Unlock()
+
 	h.log.Info("peer relay bridged", "relay", relayID, "devices", br.firstDev+"/"+deviceID)
+	var ab, ba atomic.Int64
+	cntA := &countConn{Conn: br.first, n: &ba} // reads from first = first→second
+	cntB := &countConn{Conn: stream, n: &ab}
+	pipeBidir(cntA, cntB, cntA, cntB, cntA, cntB, func(firstErr, secondErr error) {
+		h.log.Info("peer relay ended", "relay", relayID, "bytes_each_way", fmt.Sprintf("%d/%d", ba.Load(), ab.Load()),
+			"first_err", fmt.Sprint(firstErr), "second_err", fmt.Sprint(secondErr))
+		h.bridgeEnded(br)
+	})
+}
+
+// countConn counts bytes READ through it (diagnostics for relay bridges).
+type countConn struct {
+	net.Conn
+	n *atomic.Int64
+}
+
+func (c *countConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+func pairKey(a, b string) string {
+	if a > b {
+		a, b = b, a
+	}
+	return a + "|" + b
+}
+
+// bridgeEnded clears the pair index when its bridge dies.
+func (h *PeerHub) bridgeEnded(br *relayBridge) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.pairs[pairKey(br.firstDev, br.secondDev)] == br {
+		delete(h.pairs, pairKey(br.firstDev, br.secondDev))
+	}
 }
 
 // expireRelay drops an unmatched half-bridge after a grace period.
@@ -309,6 +376,12 @@ func (h *PeerHub) DeviceOffline(deviceID string) {
 		if br.firstDev == deviceID {
 			delete(h.relays, id)
 			_ = br.first.Close()
+		}
+	}
+	for key, br := range h.pairs {
+		if br.firstDev == deviceID || br.secondDev == deviceID {
+			delete(h.pairs, key)
+			br.close()
 		}
 	}
 }

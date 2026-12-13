@@ -44,8 +44,12 @@ type pipeCloser interface {
 
 // pipePair bridges two streams without traffic accounting (peer relays
 // keep their own counters on the devices).
+//
+// pipeBidir's arguments are per-copy: aR feeds copy1, bW receives it
+// (and mirrored for copy2). Passing the same conn as a copy's reader
+// AND writer loops a stream into itself — the args must cross.
 func pipePair(a, b net.Conn) {
-	pipeBidir(a, a, a, b, b, b, nil)
+	pipeBidir(a, b, a, b, a, b, nil)
 }
 
 // pipeBidir copies a↔b. As soon as EITHER direction finishes (EOF or

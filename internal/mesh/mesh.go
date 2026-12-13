@@ -59,7 +59,7 @@ type Node struct {
 	acls *aclSet
 	log  Logger
 
-	stats Stats
+	stats  Stats
 	closed atomic.Bool
 }
 
@@ -174,9 +174,16 @@ func (n *Node) StatsSnapshot() (rx, tx, dropped, aclDenied int64) {
 // Run reads packets from the TUN device and routes them until stop.
 // The wireguard TUN interface exposes batched reads; FRP.HK processes
 // one packet per read for predictable memory use.
+// maxTunRead is the largest packet the TUN layer can hand the reader.
+// Devices created with virtio-net headers may deliver kernel-offloaded
+// (GSO/TSO) super-packets up to 64 KiB regardless of the interface MTU
+// (wireguard-go sizes its buffers the same way); a buffer sized to the
+// MTU makes Read fail with "too many segments" and killed the whole
+// data plane on the first large TCP burst.
+const maxTunRead = 64 * 1024
+
 func (n *Node) Run(stop <-chan struct{}) error {
-	mtu := n.MTU()
-	buf := make([]byte, mtu+64)
+	buf := make([]byte, maxTunRead)
 	sizes := make([]int, 1)
 	for {
 		select {
@@ -186,22 +193,29 @@ func (n *Node) Run(stop <-chan struct{}) error {
 		}
 		count, err := n.dev.Read([][]byte{buf}, sizes, 0)
 		if err != nil {
-			if n.closed.Load() {
+			if n.closed.Load() || errors.Is(err, io.EOF) {
 				return nil
 			}
-			if errors.Is(err, io.EOF) {
-				return nil
+			// A transient read failure must never take the data plane
+			// down permanently: log and keep serving.
+			n.log.Warn("mesh tun read failed; continuing", "err", err.Error())
+			if !isTunRetry(err) {
+				time.Sleep(10 * time.Millisecond)
 			}
-			if isTunRetry(err) {
-				continue
-			}
-			return fmt.Errorf("mesh: tun read: %w", err)
+			continue
 		}
 		for i := 0; i < count; i++ {
 			n.routeOutbound(buf[:sizes[i]])
 		}
 	}
 }
+
+// tunWriteHeadroom reserves space before the packet for the TUN layer.
+// Devices created with virtio-net headers (modern Linux default in the
+// wireguard TUN crate) require the writer to pass an offset of at least
+// the 10-byte virtio header; wireguard-go's device uses the same
+// technique with a larger fixed offset.
+const tunWriteHeadroom = 16
 
 // Inject writes one packet from a peer into the TUN device after the ACL
 // verdict. It never blocks the caller's read loop for long.
@@ -216,7 +230,9 @@ func (n *Node) Inject(fromPeer string, packet []byte) {
 	}
 	n.stats.RxPackets.Add(1)
 	n.stats.RxBytes.Add(int64(len(packet)))
-	if _, err := n.dev.Write([][]byte{packet}, 0); err != nil && !n.closed.Load() {
+	buf := make([]byte, tunWriteHeadroom+len(packet))
+	copy(buf[tunWriteHeadroom:], packet)
+	if _, err := n.dev.Write([][]byte{buf}, tunWriteHeadroom); err != nil && !n.closed.Load() {
 		n.log.Warn("mesh tun write failed", "err", err)
 		n.stats.Dropped.Add(1)
 	}

@@ -87,6 +87,7 @@ func (c *Client) applyDocument(ctx context.Context, version int64, payload []byt
 		}
 		rt, err := c.startVisitor(ctx, spec)
 		if err != nil {
+			c.log.Error("visitor bind failed", "visitor", id, "err", err)
 			applyErrs = append(applyErrs, protocol.AppError{
 				ID: id, Code: "visitor.bind_failed", Message: err.Error(),
 			})
@@ -98,6 +99,10 @@ func (c *Client) applyDocument(ctx context.Context, version int64, payload []byt
 	// Mesh section: applied outside the app/visitor maps; a failure is
 	// reported like any other app error while the rest keeps running.
 	if err := c.mesh.Apply(doc.Mesh); err != nil {
+		// The ack carries the error to the console, but the operator
+		// watching the device ALSO needs it locally — a mesh that fails
+		// to come up must never be silent.
+		c.log.Error("mesh network failed to apply", "err", err)
 		applyErrs = append(applyErrs, protocol.AppError{
 			ID: "mesh", Code: protocol.CodeConfigInvalid, Message: err.Error(),
 		})

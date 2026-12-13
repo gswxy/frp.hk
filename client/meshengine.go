@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,9 +37,22 @@ func (e *meshEngine) Apply(spec *config.MeshSpec) error {
 		return nil
 	}
 	if e.node == nil {
-		node, err := mesh.New(spec, e.c.log)
-		if err != nil {
-			return fmt.Errorf("mesh engine: %w", err)
+		// The TUN device name may be held briefly by a predecessor
+		// process restarting (EBUSY until its fd drains). Retry so a
+		// restart converges by itself instead of leaving the mesh off
+		// until the next config push.
+		var node *mesh.Node
+		err := error(nil)
+		for attempt := 0; ; attempt++ {
+			node, err = mesh.New(spec, e.c.log)
+			if err == nil {
+				break
+			}
+			if attempt >= 10 || !strings.Contains(err.Error(), "busy") {
+				return fmt.Errorf("mesh engine: %w", err)
+			}
+			e.c.log.Warn("mesh tun busy; retrying", "attempt", attempt+1)
+			time.Sleep(1 * time.Second)
 		}
 		name, err := node.InterfaceName()
 		if err != nil {

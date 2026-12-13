@@ -12,8 +12,8 @@ import (
 // nopLogger silently drops messages (tests).
 type nopLogger struct{}
 
-func (nopLogger) Info(string, ...any) {}
-func (nopLogger) Warn(string, ...any) {}
+func (nopLogger) Info(string, ...any)  {}
+func (nopLogger) Warn(string, ...any)  {}
 func (nopLogger) Error(string, ...any) {}
 
 // isTunRetry reports transient TUN read conditions that should be retried.
@@ -27,12 +27,11 @@ func isTunRetry(err error) bool {
 }
 
 // InterfaceAddress assigns the virtual IP to the mesh TUN interface and
-// brings it up. It uses the platform's standard configuration tool; the
-// caller must hold the required privileges (root/administrator).
-//
-// WireGuard's TUN crate creates the device; address and MTU configuration
-// differ enough per platform that shelling out to the canonical tool is
-// more maintainable than reimplementing netlink/ioctl for every OS.
+// brings it up. Linux configures in-process over netlink so an
+// unprivileged client holding CAP_NET_ADMIN (setcap) works — exec'd
+// helpers do not inherit file capabilities. Other platforms use the
+// standard configuration tool and expect to run privileged
+// (root/administrator/service).
 func InterfaceAddress(name, cidr string, mtu int) error {
 	if name == "" {
 		return errors.New("mesh: empty interface name")
@@ -45,10 +44,15 @@ func InterfaceAddress(name, cidr string, mtu int) error {
 	bits, _ := ipnet.Mask.Size()
 	switch runtime.GOOS {
 	case "linux":
-		return runAll(
-			[]string{"ip", "addr", "add", fmt.Sprintf("%s/%d", ip, bits), "dev", name},
-			[]string{"ip", "link", "set", "dev", name, "mtu", fmt.Sprint(mtu), "up"},
-		)
+		if err := linuxAddrLink(name, ip, bits, mtu); err != nil {
+			return err
+		}
+		// Kernel offloads must be off for a plain-packet data plane (see
+		// DisableOffloads). Best effort: older kernels may refuse.
+		if err := DisableOffloads(name); err != nil {
+			return fmt.Errorf("mesh: %w", err)
+		}
+		return nil
 	case "darwin":
 		// macOS utun interfaces take their address as a /32 peer route form.
 		return runAll(
@@ -93,7 +97,7 @@ func AddRoute(name, subnet string) error {
 	}
 	switch runtime.GOOS {
 	case "linux":
-		return run("ip", "route", "add", subnet, "dev", name)
+		return linuxRouteAdd(name, subnet)
 	case "darwin":
 		return run("route", "-n", "add", "-net", subnet, "-interface", name)
 	case "windows":

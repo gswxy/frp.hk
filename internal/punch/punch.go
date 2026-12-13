@@ -106,9 +106,9 @@ func packetNonce(data []byte) []byte {
 
 // Params describes one coordinated punch attempt.
 type Params struct {
-	GrantID   string
-	PeerID    string
-	PeerKey   ed25519.PublicKey
+	GrantID string
+	PeerID  string
+	PeerKey ed25519.PublicKey
 	// Targets are candidate ip:port endpoints of the peer (server-observed
 	// plus local candidates). Each entry is host:port.
 	Targets []string
@@ -119,9 +119,9 @@ type Params struct {
 
 // Result reports the punch outcome.
 type Result struct {
-	Conn     *quic.Conn
+	Conn      *quic.Conn
 	RemoteUDP *net.UDPAddr // the peer's working address
-	Elapsed  time.Duration
+	Elapsed   time.Duration
 }
 
 // Exchange punches toward every target from sock until the peer's packets
@@ -295,9 +295,9 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 // large transfers don't stall on flow control or die mid-flight.
 func highBDPConfig() *quic.Config {
 	return &quic.Config{
-		MaxIdleTimeout:                     60 * time.Second,
-		KeepAlivePeriod:                    10 * time.Second,
-		EnableDatagrams:                    true,
+		MaxIdleTimeout:                 60 * time.Second,
+		KeepAlivePeriod:                10 * time.Second,
+		EnableDatagrams:                true,
 		InitialStreamReceiveWindow:     8 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 16 * 1024 * 1024,
 	}
@@ -374,12 +374,13 @@ func PeerKeyFromState(cs quic.ConnectionState) (ed25519.PublicKey, bool) {
 // both sides can frame IP packets without inventing a new wire protocol:
 // [len(4)][packet] repeated.
 func WriteRelayDatagram(w interface{ Write([]byte) (int, error) }, packet []byte) error {
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(packet)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	_, err := w.Write(packet)
+	// ONE Write for header+body: two separate writes can leave a bare
+	// length prefix behind if the stream dies between them, permanently
+	// desyncing the peer's reader.
+	buf := make([]byte, 4+len(packet))
+	binary.BigEndian.PutUint32(buf[:4], uint32(len(packet)))
+	copy(buf[4:], packet)
+	_, err := w.Write(buf)
 	return err
 }
 
