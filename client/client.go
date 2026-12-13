@@ -25,10 +25,10 @@ import (
 
 // ClientConfig is the on-disk client configuration (client.toml).
 type ClientConfig struct {
-	Server      string `toml:"server"`       // host:port of the server control plane
-	Fingerprint string `toml:"fingerprint"`  // pinned server certificate fingerprint
-	StateDir    string `toml:"state_dir"`    // identity + last-good config storage
-	Name        string `toml:"name"`         // display name used at enrollment
+	Server      string `toml:"server"`      // host:port of the server control plane
+	Fingerprint string `toml:"fingerprint"` // pinned server certificate fingerprint
+	StateDir    string `toml:"state_dir"`   // identity + last-good config storage
+	Name        string `toml:"name"`        // display name used at enrollment
 	LogLevel    string `toml:"log_level"`
 }
 
@@ -55,8 +55,8 @@ type Client struct {
 	mu             sync.Mutex
 	active         map[string]*appRuntime
 	visitors       map[string]*visitorRuntime
-	pending        map[string]chan net.Conn        // visitor ConnID → awaiting local conn
-	visitorStreams map[string]*transport.Stream    // streams that arrived early
+	pending        map[string]chan net.Conn     // visitor ConnID → awaiting local conn
+	visitorStreams map[string]*transport.Stream // streams that arrived early
 
 	healthState map[string]bool // appID → last LocalOK
 }
@@ -111,7 +111,7 @@ func (c *Client) saveState() error {
 	return util.AtomicWrite(c.statePath(), raw, 0o600)
 }
 
-func (c *Client) keyPath() string  { return c.cfg.StateDir + "/device.key" }
+func (c *Client) keyPath() string   { return c.cfg.StateDir + "/device.key" }
 func (c *Client) statePath() string { return c.cfg.StateDir + "/state.json" }
 
 // Enrolled reports whether the device has completed enrollment.

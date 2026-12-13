@@ -138,7 +138,7 @@ func ClientTLSConfig(fingerprintHex string) (*tls.Config, error) {
 		MinVersion: tls.VersionTLS12,
 		// Fingerprint pinning performs server authentication; the standard
 		// web-PKI path is intentionally not used.
-		InsecureSkipVerify:    true, //nolint:gosec // pinned fingerprint replaces chain verification
+		InsecureSkipVerify: true, //nolint:gosec // pinned fingerprint replaces chain verification
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			return clientPinned(rawCerts, [][]byte{pinned})
 		},

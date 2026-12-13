@@ -6,21 +6,22 @@ package protocol
 
 // Error codes shared by the wire protocol and the HTTP API.
 const (
-	CodeOK              = ""
-	CodeAuthFailed      = "auth.failed"          // signature or identity mismatch
-	CodeAuthRevoked     = "auth.device_revoked"  // device was revoked by admin
-	CodeAuthUnsupported = "auth.unsupported"     // unsupported protocol/client version
-	CodeEnrollInvalid   = "enroll.token_invalid" // token unknown/expired/used
-	CodeEnrollLimit     = "enroll.limit"         // device quota reached
-	CodeConfigInvalid   = "config.invalid"
-	CodePortUnavailable = "port.unavailable"
-	CodeDeviceOffline   = "device.offline"
-	CodeAppNotFound     = "app.not_found"
-	CodeAppDisabled     = "app.disabled"
-	CodeSecretMismatch  = "secret.mismatch"
-	CodeVisitorDenied   = "visitor.denied"
-	CodeServerBusy      = "server.busy"
-	CodeInternal        = "internal.error"
+	CodeOK               = ""
+	CodeAuthFailed       = "auth.failed"          // signature or identity mismatch
+	CodeAuthRevoked      = "auth.device_revoked"  // device was revoked by admin
+	CodeAuthUnsupported  = "auth.unsupported"     // unsupported protocol/client version
+	CodeEnrollInvalid    = "enroll.token_invalid" // token unknown/expired/used
+	CodeEnrollLimit      = "enroll.limit"         // device quota reached
+	CodeConfigInvalid    = "config.invalid"
+	CodePortUnavailable  = "port.unavailable"
+	CodeDeviceOffline    = "device.offline"
+	CodeAppNotFound      = "app.not_found"
+	CodeAppDisabled      = "app.disabled"
+	CodeLocalUnreachable = "app.local_unreachable" // provider could not reach its local application
+	CodeSecretMismatch   = "secret.mismatch"
+	CodeVisitorDenied    = "visitor.denied"
+	CodeServerBusy       = "server.busy"
+	CodeInternal         = "internal.error"
 )
 
 // ErrorBody is the payload of a TypeError frame.
@@ -140,4 +141,14 @@ type VisitorReply struct {
 	ConnID string `json:"conn_id"`
 	OK     bool   `json:"ok"`
 	Code   string `json:"code,omitempty"`
+}
+
+// DataReady is sent by the provider device after it dialed (or failed to
+// dial) the local application for a forwarded stream. The server uses it
+// to open the visitor side deterministically instead of racing: "ok"
+// means bytes written into this stream reach the local application.
+type DataReady struct {
+	ConnID  string `json:"conn"`
+	OK      bool   `json:"ok"`
+	Message string `json:"message,omitempty"`
 }

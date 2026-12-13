@@ -27,10 +27,10 @@ import (
 // every mutating request: cross-site forms cannot set it, which backs up
 // the SameSite=Strict cookie.
 const (
-	sessionCookie  = "frphk_session"
-	csrfHeader     = "X-FRPHK-Requested-By"
+	sessionCookie   = "frphk_session"
+	csrfHeader      = "X-FRPHK-Requested-By"
 	csrfHeaderValue = "console"
-	sessionTTL     = 12 * time.Hour
+	sessionTTL      = 12 * time.Hour
 )
 
 // apiError is the JSON error envelope. `code` is stable and localized by
@@ -387,18 +387,18 @@ type AccessView struct {
 }
 
 type AppView struct {
-	ID        string       `json:"id"`
-	DeviceID  string       `json:"device_id"`
-	Name      string       `json:"name"`
-	Kind      config.Kind  `json:"kind"`
-	LocalAddr string       `json:"local_addr"`
+	ID         string      `json:"id"`
+	DeviceID   string      `json:"device_id"`
+	Name       string      `json:"name"`
+	Kind       config.Kind `json:"kind"`
+	LocalAddr  string      `json:"local_addr"`
 	RemotePort int         `json:"remote_port"`
-	SubDomain string       `json:"subdomain"`
-	Domains   []string     `json:"domains"`
-	Enabled   bool         `json:"enabled"`
-	Access    AccessView   `json:"access"`
-	Status    AppStatView  `json:"status"`
-	CreatedAt int64        `json:"created_at"`
+	SubDomain  string      `json:"subdomain"`
+	Domains    []string    `json:"domains"`
+	Enabled    bool        `json:"enabled"`
+	Access     AccessView  `json:"access"`
+	Status     AppStatView `json:"status"`
+	CreatedAt  int64       `json:"created_at"`
 }
 
 type VisitorView struct {
@@ -566,7 +566,9 @@ func (s *Server) handleCreateEnrollToken(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleDeviceRename(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Name string `json:"name"` }
+	var req struct {
+		Name string `json:"name"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" || len(req.Name) > 64 {
 		apiError(w, http.StatusBadRequest, "request.invalid", "")
 		return
@@ -634,8 +636,12 @@ func (s *Server) handleAppCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind := config.Kind(req.Kind)
-	spec := config.AppSpec{Kind: kind, Local: req.LocalAddr, RemotePort: req.RemotePort,
-		SubDomain: strings.ToLower(req.SubDomain), Domains: req.Domains, MaxMbps: req.MaxMbps}
+	spec := config.AppSpec{ID: "new", Name: req.Name, Kind: kind, Local: req.LocalAddr,
+		RemotePort: req.RemotePort, SubDomain: strings.ToLower(req.SubDomain),
+		Domains: req.Domains, MaxMbps: req.MaxMbps}
+	if kind == config.KindSTCP && req.Secret != "" {
+		spec.Secret = req.Secret
+	}
 	for i := range spec.Domains {
 		spec.Domains[i] = strings.ToLower(strings.TrimSuffix(spec.Domains[i], "."))
 	}
@@ -970,16 +976,16 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	// Redacted export: no admin credentials, no secret material. Suitable
 	// for migrating network definitions to a new server.
 	type backupApp struct {
-		ID string `json:"id"`
-		DeviceID string `json:"device_id"`
-		Name string `json:"name"`
-		Kind config.Kind `json:"kind"`
-		LocalAddr string `json:"local_addr"`
-		RemotePort int `json:"remote_port"`
-		SubDomain string `json:"subdomain"`
-		Domains []string `json:"domains"`
-		MaxMbps int `json:"max_mbps"`
-		HealthEnabled bool `json:"health_enabled"`
+		ID            string      `json:"id"`
+		DeviceID      string      `json:"device_id"`
+		Name          string      `json:"name"`
+		Kind          config.Kind `json:"kind"`
+		LocalAddr     string      `json:"local_addr"`
+		RemotePort    int         `json:"remote_port"`
+		SubDomain     string      `json:"subdomain"`
+		Domains       []string    `json:"domains"`
+		MaxMbps       int         `json:"max_mbps"`
+		HealthEnabled bool        `json:"health_enabled"`
 	}
 	apps, _ := s.st.ListAllApps()
 	ab := make([]backupApp, 0, len(apps))

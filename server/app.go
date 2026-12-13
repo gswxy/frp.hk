@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,10 @@ type Server struct {
 
 	certHolder  atomic.Pointer[tls.Certificate]
 	fingerprint string
+
+	// readyWait holds one channel per pending provider local-dial
+	// confirmation, keyed by the provider-side connection ID.
+	readyWait sync.Map
 
 	setupCode atomic.Pointer[string]
 
@@ -73,6 +78,11 @@ func New(cfg *Config, log *slog.Logger) (*Server, error) {
 		return nil, err
 	}
 	s.pub = NewPublicManager(s)
+	logRelayEnd = func(what string, firstErr, secondErr error) {
+		log.Info("relay ended", "what", what,
+			"visitor_to_app", fmt.Sprintf("%v", firstErr),
+			"app_to_visitor", fmt.Sprintf("%v", secondErr))
+	}
 	return s, nil
 }
 
@@ -135,6 +145,11 @@ func (s *Server) Run(ctx context.Context) error {
 	errCh := make(chan error, 2)
 	go s.acceptControl(errCh)
 	if err := s.startWeb(ctx, errCh); err != nil {
+		return err
+	}
+	// Public vhost front doors (HTTP/HTTPS by Host); harmless when the
+	// binds are empty.
+	if err := s.pub.StartVhostServers(); err != nil {
 		return err
 	}
 
@@ -320,6 +335,11 @@ func (s *Server) handleAuth(sess *transport.Session, f *protocol.Frame) error {
 
 	_ = s.st.TouchDevice(device.ID, req.Platform, req.Arch, req.Version, time.Now().Unix())
 
+	// The 15s first-frame deadline has served its purpose; clear it so the
+	// steady-state control loop never times out an idle-but-healthy
+	// session (multiplexer keepalives take over from here).
+	sess.ClearReadDeadline()
+
 	reply := protocol.AuthReply{OK: true, ConfigVersion: device.ConfigVersion}
 	if req.ConfigVersion < device.ConfigVersion {
 		if payload, ver, err := s.st.LatestConfigSnapshot(device.ID); err == nil && ver == device.ConfigVersion {
@@ -387,6 +407,18 @@ func (s *Server) serveDeviceSession(sess *transport.Session, device *store.Devic
 			s.stat.UpdateDeviceStatus(device.ID, rep.Apps)
 		case protocol.TypeVisitorOpen:
 			go s.handleVisitorOpen(ds, frame)
+		case protocol.TypeDataReady:
+			var dr protocol.DataReady
+			if err := protocol.Unmarshal(frame.Body, &dr); err == nil {
+				if wait, ok := s.readyWait.Load(dr.ConnID); ok {
+					if ch, ok := wait.(chan *protocol.DataReady); ok {
+						select {
+						case ch <- &dr:
+						default:
+						}
+					}
+				}
+			}
 		case protocol.TypeError:
 			var eb protocol.ErrorBody
 			_ = protocol.Unmarshal(frame.Body, &eb)
@@ -395,6 +427,13 @@ func (s *Server) serveDeviceSession(sess *transport.Session, device *store.Devic
 			// Unknown types are ignored for forward compatibility.
 		}
 	}
+}
+
+// visitorDenied rejects a private-access request and records why: silent
+// refusals are impossible to debug for operators.
+func (s *Server) visitorDenied(ds *deviceSession, open *protocol.VisitorOpen, code, reason string) {
+	s.log.Warn("private access denied", "visitor", open.VisitorID, "device", ds.deviceID, "code", code, "reason", reason)
+	_ = ds.sess.Send(protocol.TypeVisitorReply, &protocol.VisitorReply{ConnID: open.ConnID, OK: false, Code: code})
 }
 
 // handleVisitorOpen brokers one private-access connection between a visitor
@@ -406,41 +445,64 @@ func (s *Server) handleVisitorOpen(ds *deviceSession, f *protocol.Frame) {
 	}
 	visitor, err := s.st.GetVisitor(open.VisitorID)
 	if err != nil {
-		_ = ds.sess.Send(protocol.TypeVisitorReply, &protocol.VisitorReply{ConnID: open.ConnID, OK: false, Code: protocol.CodeVisitorDenied})
+		s.visitorDenied(ds, &open, protocol.CodeVisitorDenied, "visitor not found")
 		return
 	}
 	if visitor.DeviceID != ds.deviceID {
-		_ = ds.sess.Send(protocol.TypeVisitorReply, &protocol.VisitorReply{ConnID: open.ConnID, OK: false, Code: protocol.CodeVisitorDenied})
+		s.visitorDenied(ds, &open, protocol.CodeVisitorDenied, "device mismatch")
 		return
 	}
 	if !visitor.Enabled {
-		_ = ds.sess.Send(protocol.TypeVisitorReply, &protocol.VisitorReply{ConnID: open.ConnID, OK: false, Code: protocol.CodeAppDisabled})
+		s.visitorDenied(ds, &open, protocol.CodeAppDisabled, "visitor disabled")
 		return
 	}
 	app, err := s.st.GetApp(visitor.TargetAppID)
 	if err != nil || app.Kind != config.KindSTCP || !app.Enabled {
-		_ = ds.sess.Send(protocol.TypeVisitorReply, &protocol.VisitorReply{ConnID: open.ConnID, OK: false, Code: protocol.CodeAppNotFound})
+		s.visitorDenied(ds, &open, protocol.CodeAppNotFound, "target app missing or not private")
 		return
 	}
 	provider := s.sessions.Get(app.DeviceID)
 	if provider == nil {
-		_ = ds.sess.Send(protocol.TypeVisitorReply, &protocol.VisitorReply{ConnID: open.ConnID, OK: false, Code: protocol.CodeDeviceOffline})
+		s.visitorDenied(ds, &open, protocol.CodeDeviceOffline, "provider offline")
 		return
 	}
 
 	// Provider side: a data stream that makes the provider dial its local
-	// application. Visitor side: a stream the visitor client pipes to the
-	// user's local connection waiting on ConnID.
+	// application. The provider answers with DataReady once the local
+	// dial succeeded (or failed), so the visitor side is established
+	// deterministically instead of racing.
 	connID := "v-" + util.RandomID(8)
+	wait := make(chan *protocol.DataReady, 1)
+	s.readyWait.Store(connID, wait)
+	defer s.readyWait.Delete(connID)
+
 	pStream, err := provider.sess.OpenStream(&protocol.DataHeader{AppID: app.ID, ConnID: connID})
 	if err != nil {
-		_ = ds.sess.Send(protocol.TypeVisitorReply, &protocol.VisitorReply{ConnID: open.ConnID, OK: false, Code: protocol.CodeDeviceOffline})
+		s.visitorDenied(ds, &open, protocol.CodeDeviceOffline, "provider stream failed: "+err.Error())
 		return
 	}
+
+	var ready *protocol.DataReady
+	select {
+	case ready = <-wait:
+	case <-time.After(8 * time.Second):
+		ready = &protocol.DataReady{OK: false, Message: "provider did not confirm the local connection in time"}
+	}
+
+	if !ready.OK {
+		_ = pStream.Close()
+		code := protocol.CodeLocalUnreachable
+		if ready.Message != "" {
+			s.log.Info("private access local dial failed", "visitor", open.VisitorID, "app", app.ID, "detail", ready.Message)
+		}
+		s.visitorDenied(ds, &open, code, ready.Message)
+		return
+	}
+
 	vStream, err := ds.sess.OpenStream(&protocol.DataHeader{Visitor: open.ConnID})
 	if err != nil {
 		_ = pStream.Close()
-		_ = ds.sess.Send(protocol.TypeVisitorReply, &protocol.VisitorReply{ConnID: open.ConnID, OK: false, Code: protocol.CodeDeviceOffline})
+		s.visitorDenied(ds, &open, protocol.CodeDeviceOffline, "visitor stream failed: "+err.Error())
 		return
 	}
 	if err := ds.sess.Send(protocol.TypeVisitorReply, &protocol.VisitorReply{ConnID: open.ConnID, OK: true}); err != nil {

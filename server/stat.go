@@ -15,9 +15,9 @@ type AppStat struct {
 	BytesIn     atomic.Int64
 	BytesOut    atomic.Int64
 	// State is one of the protocol app states plus client-side health.
-	State    atomic.Value // string
-	LocalOK  atomic.Bool
-	LastErr  atomic.Value // string
+	State   atomic.Value // string
+	LocalOK atomic.Bool
+	LastErr atomic.Value // string
 }
 
 // ConnOpened records a new connection.
@@ -29,8 +29,8 @@ func (a *AppStat) ConnOpened() {
 // ConnClosed records a finished connection.
 func (a *AppStat) ConnClosed() { a.ConnsActive.Add(-1) }
 
-func (a *AppStat) setState(s string)  { a.State.Store(s) }
-func (a *AppStat) setErr(s string)    { a.LastErr.Store(s) }
+func (a *AppStat) setState(s string) { a.State.Store(s) }
+func (a *AppStat) setErr(s string)   { a.LastErr.Store(s) }
 
 // AppStatView is a plain-data snapshot for the API.
 type AppStatView struct {
@@ -80,14 +80,19 @@ func (s *Stats) UpdateDeviceStatus(deviceID string, apps []protocol.AppStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, as := range apps {
-		if a := s.apps[as.ID]; a != nil {
-			a.setState(as.State)
-			a.LocalOK.Store(as.LocalOK)
-			if as.Code != "" || as.Message != "" {
-				a.setErr(as.Code + ": " + as.Message)
-			} else {
-				a.setErr("")
-			}
+		// Create on demand (private-access apps have no route record);
+		// s.mu is already held, so use the map directly, not s.App().
+		a := s.apps[as.ID]
+		if a == nil {
+			a = &AppStat{}
+			s.apps[as.ID] = a
+		}
+		a.setState(as.State)
+		a.LocalOK.Store(as.LocalOK)
+		if as.Code != "" || as.Message != "" {
+			a.setErr(as.Code + ": " + as.Message)
+		} else {
+			a.setErr("")
 		}
 	}
 }

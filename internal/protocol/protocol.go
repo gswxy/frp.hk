@@ -46,6 +46,7 @@ const (
 	TypeHeartbeatPong                    // server → client
 	TypeVisitorOpen                      // visitor client → server: request private access
 	TypeVisitorReply                     // server → visitor client
+	TypeDataReady                        // provider client → server: local dial result
 	TypeDataHeader                       // first frame on every data stream
 )
 
@@ -55,7 +56,7 @@ func (t MsgType) String() string {
 		"error", "enroll_request", "enroll_reply", "auth_request",
 		"auth_challenge", "auth_proof", "auth_reply", "config_sync",
 		"config_ack", "status_report", "heartbeat_ping", "heartbeat_pong",
-		"visitor_open", "visitor_reply", "data_header",
+		"visitor_open", "visitor_reply", "data_ready", "data_header",
 	}
 	if int(t) < len(names) && t > 0 {
 		return names[t-1]

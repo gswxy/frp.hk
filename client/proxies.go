@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,9 +17,9 @@ import (
 
 // appRuntime is one running application forwarder.
 type appRuntime struct {
-	spec   config.AppSpec
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	spec    config.AppSpec
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 	lastErr atomic.Value // string
 }
 
@@ -43,24 +44,29 @@ func (c *Client) startApp(ctx context.Context, spec config.AppSpec) *appRuntime 
 }
 
 // handleStream routes one incoming data stream.
+//
+// Ownership: the visitor path hands the stream to completeVisitor, which
+// takes over closing it; the application paths consume the stream
+// synchronously, so their Close lives here.
 func (c *Client) handleStream(ctx context.Context, sess *transport.Session, stream *transport.Stream) {
-	defer stream.Close()
-
 	// Every data stream starts with a DataHeader frame.
 	hdr, err := protocol.ReadFrame(stream)
 	if err != nil {
+		_ = stream.Close()
 		return
 	}
 	if hdr.Type != protocol.TypeDataHeader {
+		_ = stream.Close()
 		return
 	}
 	var h protocol.DataHeader
 	if err := protocol.Unmarshal(hdr.Body, &h); err != nil {
+		_ = stream.Close()
 		return
 	}
 
 	if h.Visitor != "" {
-		c.completeVisitor(h.Visitor, stream)
+		c.completeVisitor(h.Visitor, stream) // ownership transferred
 		return
 	}
 
@@ -68,27 +74,47 @@ func (c *Client) handleStream(ctx context.Context, sess *transport.Session, stre
 	rt := c.active[h.AppID]
 	c.mu.Unlock()
 	if rt == nil {
-		return // app removed meanwhile
+		_ = stream.Close() // app removed meanwhile
+		return
 	}
+	defer stream.Close()
 
 	switch rt.spec.Kind {
 	case config.KindUDP:
-		c.pipeUDP(ctx, rt, stream)
+		c.pipeUDP(ctx, rt, stream, h.ConnID)
 	default:
-		c.pipeTCP(ctx, rt, stream)
+		c.pipeTCP(ctx, rt, stream, h.ConnID)
+	}
+}
+
+// notifyReady tells the server whether the local dial for this forwarded
+// stream succeeded. The server turns this into a deterministic visitor
+// reply instead of racing stream establishment.
+func (c *Client) notifyReady(connID string, ok bool, message string) {
+	if connID == "" || !strings.HasPrefix(connID, "v-") {
+		return // plain forwarding: nobody is waiting on this signal
+	}
+	sess := c.sess.Load()
+	if sess == nil {
+		return
+	}
+	if err := sess.Send(protocol.TypeDataReady, &protocol.DataReady{ConnID: connID, OK: ok, Message: message}); err != nil {
+		c.log.Warn("data ready signal failed", "conn", connID, "err", err)
 	}
 }
 
 // pipeTCP dials the local application and pipes both directions.
-func (c *Client) pipeTCP(ctx context.Context, rt *appRuntime, stream *transport.Stream) {
+func (c *Client) pipeTCP(ctx context.Context, rt *appRuntime, stream *transport.Stream, connID string) {
 	d := net.Dialer{Timeout: 5 * time.Second}
 	local, err := d.DialContext(ctx, "tcp", rt.spec.Local)
 	if err != nil {
 		msg := fmt.Sprintf("local application %s unreachable: %v", rt.spec.Local, err)
 		rt.lastErr.Store(msg)
 		c.setLocalHealth(rt.spec.ID, false)
+		c.notifyReady(connID, false, msg)
 		return
 	}
+	c.notifyReady(connID, true, "")
 	rt.lastErr.Store("")
 	c.setLocalHealth(rt.spec.ID, true)
 
@@ -101,20 +127,23 @@ func (c *Client) pipeTCP(ctx context.Context, rt *appRuntime, stream *transport.
 		io.Copy(stream, local) //nolint:errcheck // local close propagates
 		done <- struct{}{}
 	}()
-	<-done
-	<-done
+	<-done // first direction finished: tear both down (see platforms.md)
+	_ = stream.Close()
 	_ = local.Close()
+	<-done
 }
 
 // pipeUDP handles one remote-peer UDP session stream: frames in, datagrams
 // to the local application, replies back as frames.
-func (c *Client) pipeUDP(ctx context.Context, rt *appRuntime, stream *transport.Stream) {
+func (c *Client) pipeUDP(ctx context.Context, rt *appRuntime, stream *transport.Stream, connID string) {
 	lconn, err := net.Dial("udp", rt.spec.Local)
 	if err != nil {
 		rt.lastErr.Store(fmt.Sprintf("local udp application %s unreachable: %v", rt.spec.Local, err))
 		c.setLocalHealth(rt.spec.ID, false)
+		c.notifyReady(connID, false, "local udp application unreachable")
 		return
 	}
+	c.notifyReady(connID, true, "")
 	defer lconn.Close()
 	rt.lastErr.Store("")
 
@@ -222,6 +251,7 @@ func (c *Client) startVisitor(ctx context.Context, spec config.VisitorSpec) (*vi
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	rt := &visitorRuntime{spec: spec, ln: ln, cancel: cancel}
+	c.log.Info("visitor listener started", "visitor", spec.ID, "addr", ln.Addr().String())
 	rt.wg.Add(1)
 	go func() {
 		defer rt.wg.Done()
@@ -230,6 +260,7 @@ func (c *Client) startVisitor(ctx context.Context, spec config.VisitorSpec) (*vi
 			if err != nil {
 				return
 			}
+			c.log.Debug("visitor conn accepted", "visitor", spec.ID)
 			go c.handleVisitorConn(ctx, spec, conn)
 		}
 	}()
@@ -242,6 +273,7 @@ func (c *Client) handleVisitorConn(ctx context.Context, spec config.VisitorSpec,
 	defer conn.Close()
 	sess := c.sess.Load()
 	if sess == nil {
+		c.log.Warn("visitor conn refused: no session", "visitor", spec.ID)
 		return
 	}
 	connID := newConnID()
@@ -255,29 +287,38 @@ func (c *Client) handleVisitorConn(ctx context.Context, spec config.VisitorSpec,
 		c.mu.Unlock()
 	}()
 
+	c.log.Info("visitor open request", "visitor", spec.ID, "conn", connID)
 	if err := sess.Send(protocol.TypeVisitorOpen, &protocol.VisitorOpen{VisitorID: spec.ID, ConnID: connID}); err != nil {
+		c.log.Warn("visitor open send failed", "visitor", spec.ID, "err", err)
 		return
 	}
 
 	// The server answers with a VisitorReply and then bridges a data
 	// stream identified by ConnID. Either may arrive first.
-	remote, ok := c.awaitVisitorSide(ctx, connID, ch, 10*time.Second)
+	remote, ok := c.awaitVisitorSide(ctx, connID, ch, 15*time.Second)
 	if !ok {
+		c.log.Warn("visitor stream never arrived", "visitor", spec.ID, "conn", connID)
 		return
 	}
+	c.log.Info("visitor relay established", "visitor", spec.ID, "conn", connID)
 	defer remote.Close()
 
 	done := make(chan struct{}, 2)
+	var upErr, downErr error
 	go func() {
-		io.Copy(remote, conn) //nolint:errcheck // close propagates
+		_, upErr = io.Copy(remote, conn)
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(conn, remote) //nolint:errcheck // close propagates
+		_, downErr = io.Copy(conn, remote)
 		done <- struct{}{}
 	}()
+	<-done // first direction finished: tear both down
+	_ = remote.Close()
+	_ = conn.Close()
 	<-done
-	<-done
+	c.log.Info("visitor relay finished", "visitor", spec.ID, "conn", connID,
+		"user_to_remote", fmt.Sprintf("%v", upErr), "remote_to_user", fmt.Sprintf("%v", downErr))
 }
 
 // awaitVisitorSide waits for the bridged data stream. A nil value on the
@@ -286,16 +327,20 @@ func (c *Client) awaitVisitorSide(ctx context.Context, connID string, ch chan ne
 	select {
 	case got := <-ch:
 		if got == nil {
+			c.log.Warn("visitor request refused by server", "conn", connID)
 			return nil, false
 		}
 		s, ok := got.(*transport.Stream)
 		if !ok {
+			c.log.Warn("visitor stream type mismatch", "conn", connID)
 			return nil, false
 		}
 		return s, true
 	case <-time.After(timeout):
+		c.log.Warn("visitor stream timeout", "conn", connID)
 		return nil, false
 	case <-ctx.Done():
+		c.log.Warn("visitor wait cancelled", "conn", connID)
 		return nil, false
 	}
 }

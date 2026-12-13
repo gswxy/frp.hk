@@ -18,11 +18,11 @@ type Kind string
 
 // Supported kinds.
 const (
-	KindTCP  Kind = "tcp"   // raw TCP forwarding (games, SSH, RDP, ...)
-	KindUDP  Kind = "udp"   // raw UDP forwarding
-	KindHTTP Kind = "http"  // HTTP reverse proxy routed by Host
-	KindTLS  Kind = "tls"   // TLS passthrough on a dedicated public port
-	KindSTCP Kind = "stcp"  // private access; reachable only with the secret
+	KindTCP  Kind = "tcp"  // raw TCP forwarding (games, SSH, RDP, ...)
+	KindUDP  Kind = "udp"  // raw UDP forwarding
+	KindHTTP Kind = "http" // HTTP reverse proxy routed by Host
+	KindTLS  Kind = "tls"  // TLS passthrough on a dedicated public port
+	KindSTCP Kind = "stcp" // private access; reachable only with the secret
 )
 
 // ValidKinds lists all supported kinds (used by validation and docs).
@@ -43,7 +43,7 @@ type AppSpec struct {
 	ID         string   `json:"id"`
 	Name       string   `json:"name"`
 	Kind       Kind     `json:"kind"`
-	Local      string   `json:"local"` // host:port on the device network
+	Local      string   `json:"local"`                 // host:port on the device network
 	RemotePort int      `json:"remote_port,omitempty"` // 0 = server-assigned (tcp/udp/tls)
 	SubDomain  string   `json:"subdomain,omitempty"`   // <sub>.<subdomain_host> (http)
 	Domains    []string `json:"domains,omitempty"`     // custom domains (http)
@@ -66,9 +66,9 @@ type VisitorSpec struct {
 
 // Document is the full device configuration.
 type Document struct {
-	Version  int64          `json:"version"`
-	Apps     []AppSpec      `json:"apps"`
-	Visitors []VisitorSpec  `json:"visitors,omitempty"`
+	Version  int64         `json:"version"`
+	Apps     []AppSpec     `json:"apps"`
+	Visitors []VisitorSpec `json:"visitors,omitempty"`
 }
 
 var (
@@ -153,7 +153,9 @@ func (a *AppSpec) validate(index int) error {
 			return fmt.Errorf("%s: http needs subdomain or domains", label)
 		}
 	}
-	if a.Kind == KindSTCP {
+	if a.Kind == KindSTCP && a.Secret != "" {
+		// Server-authored documents omit the secret (the server enforces
+		// pairing itself); when present, it must still be strong.
 		if len(a.Secret) < 16 {
 			return fmt.Errorf("%s: stcp secret must be at least 16 characters", label)
 		}
@@ -180,7 +182,7 @@ func (v *VisitorSpec) validate() error {
 	if !idRe.MatchString(v.TargetDeviceID) || !idRe.MatchString(v.TargetAppID) {
 		return fmt.Errorf("visitor %s: invalid target", v.ID)
 	}
-	if len(v.Secret) < 16 {
+	if v.Secret != "" && len(v.Secret) < 16 {
 		return fmt.Errorf("visitor %s: secret too short", v.ID)
 	}
 	return nil

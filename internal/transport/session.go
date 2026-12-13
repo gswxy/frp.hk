@@ -66,6 +66,17 @@ func AcceptSession(conn net.Conn) (*Session, error) {
 	return &Session{sess: sess}, nil
 }
 
+// ClearReadDeadline removes the handshake-phase deadline from the control
+// stream once authentication has completed; steady-state liveness is
+// handled by multiplexer keepalives instead.
+func (s *Session) ClearReadDeadline() {
+	s.ctrlMu.Lock()
+	defer s.ctrlMu.Unlock()
+	if s.ctrl != nil {
+		_ = s.ctrl.SetReadDeadline(time.Time{})
+	}
+}
+
 // AcceptControl returns the control stream established by the client.
 // It must be called once before any data streams are accepted.
 func (s *Session) AcceptControl() (net.Conn, error) {

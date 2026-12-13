@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -278,9 +278,10 @@ func (pm *PublicManager) handleTCPConn(r *route, conn net.Conn) {
 	defer stream.Close()
 
 	lim := r.limiter
-	sent, received := pipeBoth(lim.Reader(conn), lim.Writer(conn), lim.Reader(stream), lim.Writer(stream))
-	r.stat.BytesIn.Add(received) // bytes from the internet toward the app
-	r.stat.BytesOut.Add(sent)    // bytes from the app toward the internet
+	dev := newStatConn(stream, &r.stat.BytesIn, &r.stat.BytesOut)
+	// Visitor → app through the throttled, counted device stream; app →
+	// visitor through the throttled public connection.
+	pipeBidir(lim.Reader(conn), dev, stream, lim.Reader(dev), conn, conn, nil)
 }
 
 func (pm *PublicManager) readLoopUDP(port int, conn *net.UDPConn, r *route) {
@@ -295,18 +296,19 @@ func (pm *PublicManager) readLoopUDP(port int, conn *net.UDPConn, r *route) {
 		peer := r.udpPeers[key]
 		if peer == nil {
 			ctx, cancel := context.WithCancel(context.Background())
-			peer = &udpPeer{lastWrite: time.Now(), cancel: cancel}
+			// The channel exists before the writer goroutine starts, so
+			// the very first datagram is never dropped on the race.
+			peer = &udpPeer{sendCh: make(chan []byte, 64), lastWrite: time.Now(), cancel: cancel}
 			r.udpPeers[key] = peer
 			go pm.udpPeerWriter(r, conn, addr, peer, ctx)
 		}
 		peer.lastWrite = time.Now()
+		ch := peer.sendCh
 		pm.mu.Unlock()
-		if peer.sendCh != nil {
-			select {
-			case peer.sendCh <- append([]byte(nil), buf[:n]...):
-			default:
-				// Drop rather than block the public socket: UDP semantics.
-			}
+		select {
+		case ch <- append([]byte(nil), buf[:n]...):
+		default:
+			// Drop rather than block the public socket: UDP semantics.
 		}
 	}
 }
@@ -346,10 +348,7 @@ func (pm *PublicManager) udpPeerWriter(r *route, conn *net.UDPConn, addr *net.UD
 		}
 	}()
 
-	ch := make(chan []byte, 64)
-	pm.mu.Lock()
-	peer.sendCh = ch
-	pm.mu.Unlock()
+	ch := peer.sendCh
 
 	idle := time.NewTimer(90 * time.Second)
 	defer idle.Stop()
@@ -476,33 +475,18 @@ func (pm *PublicManager) ReleasePort(port int) {
 	pm.mu.Unlock()
 }
 
-// pipeBoth copies a↔b and returns bytes sent (a→b) and received (b→a).
-// It closes both sides when either direction finishes.
-func pipeBoth(src io.Reader, dstW io.Writer, dst io.Reader, srcW io.Writer) (sent, received int64) {
-	done := make(chan struct{}, 2)
-	var sentN, recvN int64
-	go func() {
-		n, _ := io.Copy(dstW, src)
-		sentN = n
-		done <- struct{}{}
-	}()
-	n, _ := io.Copy(srcW, dst)
-	recvN = n
-	done <- struct{}{}
-	<-done
-	<-done
-	return sentN, recvN
-}
-
 // pipeRelay bridges two multiplexed streams (visitor ↔ provider) and
 // accounts traffic on the application being accessed.
-func pipeRelay(provider, visitor io.ReadWriteCloser, stat *AppStat) {
-	defer provider.Close()
-	defer visitor.Close()
-	sent, received := pipeBoth(provider, visitor, visitor, provider)
-	stat.BytesIn.Add(received)
-	stat.BytesOut.Add(sent)
+func pipeRelay(provider, visitor net.Conn, stat *AppStat) {
+	dev := newStatConn(provider, &stat.BytesIn, &stat.BytesOut)
+	pipeBidir(visitor, dev, provider, dev, visitor, visitor, func(firstErr, secondErr error) {
+		logRelayEnd("private-access relay", firstErr, secondErr)
+	})
 }
+
+// logRelayEnd records why a relay ended. A relay dying bytes after
+// establishment is exactly what operators need to see.
+var logRelayEnd = func(what string, firstErr, secondErr error) {}
 
 // CloseAll closes every live device session.
 func (r *SessionRegistry) CloseAll(reason string) {
@@ -576,8 +560,14 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 			pm.serveErrorPage(w, http.StatusServiceUnavailable)
 			return
 		}
+		target := &url.URL{Scheme: "http", Host: "frphk-device.internal"}
 		rp := &httputil.ReverseProxy{
 			Rewrite: func(pr *httputil.ProxyRequest) {
+				// Point the outbound request at a synthetic target: the
+				// transport dials the device through the mux stream below,
+				// so the URL only needs to be well-formed. The original
+				// Host header is preserved for the local application.
+				pr.SetURL(target)
 				pr.Out.Host = r.Host
 				// Preserve real visitor information for the local app.
 				if clientIP, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil {
@@ -598,12 +588,13 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 					if err != nil {
 						return nil, err
 					}
-					return stream, nil
+					return newStatConn(stream, &route.stat.BytesIn, &route.stat.BytesOut), nil
 				},
 				DisableKeepAlives: true, // each request mux stream is single-use
 			},
 			FlushInterval: 100 * time.Millisecond, // stream responses (SSE etc.)
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				pm.log.Warn("http app request failed", "app", route.app.ID, "host", r.Host, "err", err)
 				pm.serveErrorPage(w, http.StatusBadGateway)
 			},
 		}
