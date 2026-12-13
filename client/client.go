@@ -59,12 +59,13 @@ type Client struct {
 	link atomic.Pointer[transport.Link]
 	wg   sync.WaitGroup
 
-	mu             sync.Mutex
-	active         map[string]*appRuntime
-	visitors       map[string]*visitorRuntime
-	pending        map[string]chan net.Conn // visitor ConnID → awaiting local conn
-	visitorStreams map[string]net.Conn      // streams that arrived early
-	streamEOF      map[string]chan struct{} // relayed ConnID → EOF signal
+	mu            sync.Mutex
+	active        map[string]*appRuntime
+	visitors      map[string]*visitorRuntime
+	pending       map[string]chan streamPair // visitor ConnID → awaiting complete stream pair
+	visitorParts  map[string]*streamPair     // visitor streams arrived before their counterpart
+	visitorParked map[string]streamPair      // complete pairs that arrived before the waiter
+	relayParts    map[string]*relayJoin      // provider-side relay pairs keyed by ConnID
 
 	healthState map[string]bool // appID → last LocalOK
 
@@ -85,9 +86,10 @@ func New(cfg ClientConfig, log *slog.Logger) (*Client, error) {
 		log:            log,
 		active:         make(map[string]*appRuntime),
 		visitors:       make(map[string]*visitorRuntime),
-		pending:        make(map[string]chan net.Conn),
-		visitorStreams: make(map[string]net.Conn),
-		streamEOF:      make(map[string]chan struct{}),
+		pending:        make(map[string]chan streamPair),
+		visitorParts:   make(map[string]*streamPair),
+		visitorParked:  make(map[string]streamPair),
+		relayParts:     make(map[string]*relayJoin),
 		healthState:    make(map[string]bool),
 	}
 	if err := c.loadState(); err != nil {
@@ -380,19 +382,6 @@ func (c *Client) handleControlFrame(ctx context.Context, sess transport.Link, f 
 		return nil
 	case protocol.TypeHeartbeatPong:
 		return nil
-	case protocol.TypeHalfClose:
-		var hc protocol.HalfClose
-		if err := protocol.Unmarshal(f.Body, &hc); err == nil {
-			c.mu.Lock()
-			if ch, ok := c.streamEOF[hc.ConnID]; ok {
-				select {
-				case ch <- struct{}{}:
-				default:
-				}
-			}
-			c.mu.Unlock()
-		}
-		return nil
 	case protocol.TypePeerGrant:
 		var g protocol.PeerGrant
 		if err := protocol.Unmarshal(f.Body, &g); err != nil {
@@ -413,19 +402,23 @@ func (c *Client) handleControlFrame(ctx context.Context, sess transport.Link, f 
 			return err
 		}
 		if rep.OK {
-			return nil // success is signaled by the bridged data stream
+			return nil // success is signaled by the bridged data streams
 		}
 		c.mu.Lock()
-		if s, ok := c.visitorStreams[rep.ConnID]; ok {
-			delete(c.visitorStreams, rep.ConnID)
-			_ = s.Close()
+		if p, ok := c.visitorParked[rep.ConnID]; ok {
+			delete(c.visitorParked, rep.ConnID)
+			p.close()
+		}
+		if p, ok := c.visitorParts[rep.ConnID]; ok {
+			delete(c.visitorParts, rep.ConnID)
+			p.close()
 		}
 		ch := c.pending[rep.ConnID]
 		c.mu.Unlock()
 		if ch != nil {
-			// The server refused; hand a nil so the waiter fails fast.
+			// The server refused; hand an empty pair so the waiter fails fast.
 			select {
-			case ch <- nil:
+			case ch <- streamPair{}:
 			default:
 			}
 		}

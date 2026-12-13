@@ -165,14 +165,14 @@ func (c *Client) serveSTCPDirect(appID string, stream net.Conn) {
 		return
 	}
 	// Half-close aware piping: when the visitor stops sending, the local
-	// app sees EOF but its replies keep flowing back.
+	// app sees EOF but its replies keep flowing back. The stream itself
+	// must NOT be closed on upload EOF — writes after Close would fail
+	// and kill the download; it is closed only after both directions
+	// finish.
 	upDone := make(chan struct{}, 1)
 	downDone := make(chan struct{}, 1)
 	go func() {
 		_, _ = io.Copy(local, stream)
-		if hc, ok := stream.(halfCloser); ok {
-			_ = hc.CloseWrite()
-		}
 		if tc, ok := local.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}

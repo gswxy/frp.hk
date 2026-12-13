@@ -167,15 +167,6 @@ type DataReady struct {
 	Message string `json:"message,omitempty"`
 }
 
-// HalfClose signals EOF on one direction of a relayed private-access
-// stream. The smux relay has no wire-level half-close, so the visitor
-// sends this control frame when the local side finished uploading; the
-// provider then half-closes its LOCAL application socket, letting
-// echo-style flows drain their replies before teardown.
-type HalfClose struct {
-	ConnID string `json:"conn"`
-}
-
 // ---- hybrid kernel: path discovery, direct links, web P2P -----------------
 
 // PathReport is the client's connectivity snapshot. PublicV4/PublicV6 are

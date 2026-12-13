@@ -55,7 +55,6 @@ const (
 	TypePeerState                        // client → server: direct link health
 	TypeWebSignal                        // server → client: browser WebRTC signaling
 	TypeWebStat                          // client → server: browser direct stats
-	TypeHalfClose                        // both ways: relayed stream EOF signal
 )
 
 // String names a message type (used in logs).
@@ -66,7 +65,7 @@ func (t MsgType) String() string {
 		"config_ack", "status_report", "heartbeat_ping", "heartbeat_pong",
 		"visitor_open", "visitor_reply", "data_ready", "data_header",
 		"path_report", "peer_negotiate", "peer_grant", "peer_signal",
-		"peer_state", "web_signal", "web_stat", "half_close",
+		"peer_state", "web_signal", "web_stat",
 	}
 	if int(t) < len(names) && t > 0 {
 		return names[t-1]
@@ -148,11 +147,24 @@ func Unmarshal(body []byte, v any) error {
 type DataHeader struct {
 	AppID   string `json:"app,omitempty"`
 	ConnID  string `json:"conn,omitempty"`
+	Dir     uint8  `json:"dir,omitempty"`     // stream direction for relay pairs (see Dir*)
 	Visitor string `json:"visitor,omitempty"` // set for visitor-side streams
 	Peer    string `json:"peer,omitempty"`    // server-relayed peer stream: other device
 	RelayID string `json:"relay,omitempty"`   // correlation id for peer relay bridges
 	Mesh    bool   `json:"mesh,omitempty"`    // stream carries mesh datagrams
 }
+
+// Stream direction for relayed TCP connections. smux streams have no
+// wire-level half-close, so the server relays one connection as TWO
+// unidirectional streams: an EOF on a stream ends only that direction,
+// which is exactly TCP half-close semantics. Upload-then-download flows
+// (uploads, echo protocols) drain correctly on every transport; peers
+// with native half-close (direct QUIC links) use a single duplex stream.
+const (
+	DirDuplex uint8 = iota // single bidirectional stream (direct links, UDP, legacy)
+	DirUp                  // visitor/user → application direction
+	DirDown                // application → visitor/user direction
+)
 
 // UDPFrame is one datagram carried over a UDP data stream. It uses a
 // compact binary layout to avoid base64 inflation:

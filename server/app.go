@@ -48,11 +48,6 @@ type Server struct {
 	// confirmation, keyed by the provider-side connection ID.
 	readyWait sync.Map
 
-	// relays maps visitor ConnIDs to their provider sessions so EOF
-	// signals can be forwarded across the bridge (smux has no wire-level
-	// half-close).
-	relays sync.Map // visitorConnID → *deviceSession (provider)
-
 	setupCode atomic.Pointer[string]
 
 	// cfgPath is the config file path; runtime settings changes are
@@ -442,11 +437,6 @@ func (s *Server) serveDeviceSession(sess transport.Link, device *store.Device, r
 			s.stat.UpdateDeviceStatus(device.ID, rep.Apps)
 		case protocol.TypeVisitorOpen:
 			go s.handleVisitorOpen(ds, frame)
-		case protocol.TypeHalfClose:
-			var hc protocol.HalfClose
-			if err := protocol.Unmarshal(frame.Body, &hc); err == nil {
-				s.halfCloseForVisitor(ds, hc.ConnID)
-			}
 		case protocol.TypePathReport:
 			var rep protocol.PathReport
 			if err := protocol.Unmarshal(frame.Body, &rep); err == nil {
@@ -565,17 +555,25 @@ func (s *Server) handleVisitorOpen(ds *deviceSession, f *protocol.Frame) {
 		return
 	}
 
-	// Provider side: a data stream that makes the provider dial its local
-	// application. The provider answers with DataReady once the local
-	// dial succeeded (or failed), so the visitor side is established
-	// deterministically instead of racing.
+	// Provider side: TWO one-directional streams that make the provider
+	// dial its local application. The provider answers with DataReady
+	// once the local dial succeeded (or failed), so the visitor side is
+	// established deterministically instead of racing. One stream per
+	// direction gives relayed connections real half-close semantics on
+	// transports whose streams cannot half-close (smux).
 	connID := "v-" + util.RandomID(8)
 	wait := make(chan *protocol.DataReady, 1)
 	s.readyWait.Store(connID, wait)
 	defer s.readyWait.Delete(connID)
 
-	pStream, err := provider.sess.OpenStream(&protocol.DataHeader{AppID: app.ID, ConnID: connID})
+	pUp, err := provider.sess.OpenStream(&protocol.DataHeader{AppID: app.ID, ConnID: connID, Dir: protocol.DirUp})
 	if err != nil {
+		s.visitorDenied(ds, &open, protocol.CodeDeviceOffline, "provider stream failed: "+err.Error())
+		return
+	}
+	pDown, err := provider.sess.OpenStream(&protocol.DataHeader{AppID: app.ID, ConnID: connID, Dir: protocol.DirDown})
+	if err != nil {
+		_ = pUp.Close()
 		s.visitorDenied(ds, &open, protocol.CodeDeviceOffline, "provider stream failed: "+err.Error())
 		return
 	}
@@ -588,7 +586,8 @@ func (s *Server) handleVisitorOpen(ds *deviceSession, f *protocol.Frame) {
 	}
 
 	if !ready.OK {
-		_ = pStream.Close()
+		_ = pUp.Close()
+		_ = pDown.Close()
 		code := protocol.CodeLocalUnreachable
 		if ready.Message != "" {
 			s.log.Info("private access local dial failed", "visitor", open.VisitorID, "app", app.ID, "detail", ready.Message)
@@ -597,33 +596,32 @@ func (s *Server) handleVisitorOpen(ds *deviceSession, f *protocol.Frame) {
 		return
 	}
 
-	vStream, err := ds.sess.OpenStream(&protocol.DataHeader{Visitor: open.ConnID})
+	vUp, err := ds.sess.OpenStream(&protocol.DataHeader{Visitor: open.ConnID, Dir: protocol.DirUp})
 	if err != nil {
-		_ = pStream.Close()
+		_ = pUp.Close()
+		_ = pDown.Close()
+		s.visitorDenied(ds, &open, protocol.CodeDeviceOffline, "visitor stream failed: "+err.Error())
+		return
+	}
+	vDown, err := ds.sess.OpenStream(&protocol.DataHeader{Visitor: open.ConnID, Dir: protocol.DirDown})
+	if err != nil {
+		_ = pUp.Close()
+		_ = pDown.Close()
+		_ = vUp.Close()
 		s.visitorDenied(ds, &open, protocol.CodeDeviceOffline, "visitor stream failed: "+err.Error())
 		return
 	}
 	if err := ds.sess.Send(protocol.TypeVisitorReply, &protocol.VisitorReply{ConnID: open.ConnID, OK: true}); err != nil {
-		_ = pStream.Close()
-		_ = vStream.Close()
+		_ = pUp.Close()
+		_ = pDown.Close()
+		_ = vUp.Close()
+		_ = vDown.Close()
 		return
 	}
-	// Remember the bridge for EOF forwarding until it tears down.
-	s.relays.Store(open.ConnID, provider)
-	defer s.relays.Delete(open.ConnID)
 
 	s.stat.App(app.ID).ConnOpened()
-	pipeRelay(pStream, vStream, s.stat.App(app.ID))
-}
-
-// halfCloseForVisitor forwards a visitor-side EOF to the provider device
-// so echo flows can drain before the bridge is torn down.
-func (s *Server) halfCloseForVisitor(visitor *deviceSession, connID string) {
-	if v, ok := s.relays.Load(connID); ok {
-		if provider, ok := v.(*deviceSession); ok && provider != visitor {
-			_ = provider.sess.Send(protocol.TypeHalfClose, &protocol.HalfClose{ConnID: connID})
-		}
-	}
+	bridgeRelay(vUp, vDown, pUp, pDown, s.stat.App(app.ID),
+		func(firstErr, secondErr error) { logRelayEnd("private-access relay", firstErr, secondErr) })
 }
 
 func portOf(bind string) string {

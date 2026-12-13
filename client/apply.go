@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net"
 	"time"
 
 	"github.com/gswxy/frp.hk/internal/config"
@@ -193,7 +192,19 @@ func (c *Client) teardownAll() {
 		rt.stop()
 		delete(c.visitors, id)
 	}
-	c.pending = make(map[string]chan net.Conn)
+	c.pending = make(map[string]chan streamPair)
+	for id, p := range c.visitorParts {
+		delete(c.visitorParts, id)
+		p.close()
+	}
+	for id, p := range c.visitorParked {
+		delete(c.visitorParked, id)
+		p.close()
+	}
+	for id, j := range c.relayParts {
+		delete(c.relayParts, id)
+		j.close()
+	}
 }
 
 // expectFrame reads frames until one of the wanted type arrives.

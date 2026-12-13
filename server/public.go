@@ -261,7 +261,8 @@ func (pm *PublicManager) acceptLoopTCP(port int, ln net.Listener, r *route) {
 	}
 }
 
-// handleTCPConn bridges one public inbound connection to the device.
+// handleTCPConn bridges one public inbound connection to the device over
+// two one-directional streams (half-close correct on any transport).
 func (pm *PublicManager) handleTCPConn(r *route, conn net.Conn) {
 	defer conn.Close()
 	r.stat.ConnOpened()
@@ -272,19 +273,33 @@ func (pm *PublicManager) handleTCPConn(r *route, conn net.Conn) {
 		return // device dropped between accept and now
 	}
 	connID := "c-" + util.RandomID(8)
-	stream, err := ds.sess.OpenStream(&protocol.DataHeader{AppID: r.app.ID, ConnID: connID})
+	pUp, err := ds.sess.OpenStream(&protocol.DataHeader{AppID: r.app.ID, ConnID: connID, Dir: protocol.DirUp})
 	if err != nil {
 		r.stat.setErr("device stream: " + err.Error())
 		return
 	}
-	defer stream.Close()
+	pDown, err := ds.sess.OpenStream(&protocol.DataHeader{AppID: r.app.ID, ConnID: connID, Dir: protocol.DirDown})
+	if err != nil {
+		_ = pUp.Close()
+		r.stat.setErr("device stream: " + err.Error())
+		return
+	}
 
+	// Both directions throttled (read side) and counted (device side),
+	// as before — the bridge itself is direction-aware now.
 	lim := r.limiter
-	dev := newStatConn(stream, &r.stat.BytesIn, &r.stat.BytesOut)
-	// Visitor → app through the throttled, counted device stream; app →
-	// visitor through the throttled public connection.
-	pipeBidir(lim.Reader(conn), dev, stream, lim.Reader(dev), conn, conn, nil)
+	bridgeRelay(limitedConn{conn, lim.Reader(conn)}, conn, pUp,
+		limitedConn{pDown, lim.Reader(pDown)}, r.stat, nil)
 }
+
+// limitedConn applies a read-side rate limit to one direction of a relay
+// bridge without changing write/close behavior.
+type limitedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (l limitedConn) Read(p []byte) (int, error) { return l.r.Read(p) }
 
 func (pm *PublicManager) readLoopUDP(port int, conn *net.UDPConn, r *route) {
 	buf := make([]byte, 64*1024)
@@ -475,15 +490,6 @@ func (pm *PublicManager) ReleasePort(port int) {
 	pm.mu.Lock()
 	delete(pm.reservedPorts, port)
 	pm.mu.Unlock()
-}
-
-// pipeRelay bridges two multiplexed streams (visitor ↔ provider) and
-// accounts traffic on the application being accessed.
-func pipeRelay(provider, visitor net.Conn, stat *AppStat) {
-	dev := newStatConn(provider, &stat.BytesIn, &stat.BytesOut)
-	pipeBidir(visitor, dev, provider, dev, visitor, visitor, func(firstErr, secondErr error) {
-		logRelayEnd("private-access relay", firstErr, secondErr)
-	})
 }
 
 // logRelayEnd records why a relay ended. A relay dying bytes after
