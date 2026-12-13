@@ -471,11 +471,22 @@ func (m *peerManager) pingLoop(ctx context.Context) {
 
 // ---- outbound consumer APIs -------------------------------------------------
 
-// qstreamConn adapts *quic.Stream to net.Conn.
+// qstreamConn adapts *quic.Stream to net.Conn. Close() fully closes both
+// directions (Close alone only sends the FIN on the send side).
 type qstreamConn struct{ *quic.Stream; l *peerLink }
 
 func (q qstreamConn) LocalAddr() net.Addr  { return q.l.conn.LocalAddr() }
 func (q qstreamConn) RemoteAddr() net.Addr { return q.l.conn.RemoteAddr() }
+
+// CloseWrite sends the QUIC FIN (stream Close semantics) without touching
+// the receive direction, enabling half-close echo flows.
+func (q qstreamConn) CloseWrite() error { return q.Stream.Close() }
+
+// Close fully tears the stream down (FIN + stop reading).
+func (q qstreamConn) Close() error {
+	q.Stream.CancelRead(0)
+	return q.Stream.Close()
+}
 
 // stcpDirectDial opens one stream to the provider over a direct link.
 // The returned conn is already authenticated by the grant allowlist on

@@ -64,6 +64,7 @@ type Client struct {
 	visitors       map[string]*visitorRuntime
 	pending        map[string]chan net.Conn // visitor ConnID → awaiting local conn
 	visitorStreams map[string]net.Conn      // streams that arrived early
+	streamEOF      map[string]chan struct{} // relayed ConnID → EOF signal
 
 	healthState map[string]bool // appID → last LocalOK
 
@@ -86,6 +87,7 @@ func New(cfg ClientConfig, log *slog.Logger) (*Client, error) {
 		visitors:       make(map[string]*visitorRuntime),
 		pending:        make(map[string]chan net.Conn),
 		visitorStreams: make(map[string]net.Conn),
+		streamEOF:      make(map[string]chan struct{}),
 		healthState:    make(map[string]bool),
 	}
 	if err := c.loadState(); err != nil {
@@ -377,6 +379,19 @@ func (c *Client) handleControlFrame(ctx context.Context, sess transport.Link, f 
 		}
 		return nil
 	case protocol.TypeHeartbeatPong:
+		return nil
+	case protocol.TypeHalfClose:
+		var hc protocol.HalfClose
+		if err := protocol.Unmarshal(f.Body, &hc); err == nil {
+			c.mu.Lock()
+			if ch, ok := c.streamEOF[hc.ConnID]; ok {
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}
+			c.mu.Unlock()
+		}
 		return nil
 	case protocol.TypePeerGrant:
 		var g protocol.PeerGrant

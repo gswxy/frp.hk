@@ -55,6 +55,7 @@ const (
 	TypePeerState                        // client → server: direct link health
 	TypeWebSignal                        // server → client: browser WebRTC signaling
 	TypeWebStat                          // client → server: browser direct stats
+	TypeHalfClose                        // both ways: relayed stream EOF signal
 )
 
 // String names a message type (used in logs).
@@ -65,7 +66,7 @@ func (t MsgType) String() string {
 		"config_ack", "status_report", "heartbeat_ping", "heartbeat_pong",
 		"visitor_open", "visitor_reply", "data_ready", "data_header",
 		"path_report", "peer_negotiate", "peer_grant", "peer_signal",
-		"peer_state", "web_signal", "web_stat",
+		"peer_state", "web_signal", "web_stat", "half_close",
 	}
 	if int(t) < len(names) && t > 0 {
 		return names[t-1]

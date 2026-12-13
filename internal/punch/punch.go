@@ -265,11 +265,7 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 
 	start := time.Now()
 	if p.Initiator {
-		qcfg := &quic.Config{
-			MaxIdleTimeout:  25 * time.Second,
-			KeepAlivePeriod: 8 * time.Second,
-			EnableDatagrams: true,
-		}
+		qcfg := highBDPConfig()
 		conn, err := quic.Dial(context.Background(), sock, peer, peerCfg, qcfg)
 		if err != nil {
 			return nil, fmt.Errorf("punch: quic dial: %w", err)
@@ -280,11 +276,7 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 	// Responder: run a QUIC listener bound to the punched socket. The
 	// accept window slightly exceeds the overall punch timeout so a slow
 	// initiator still gets in.
-	listener, err := quic.Listen(sock, tlsCfg, &quic.Config{
-		MaxIdleTimeout:  25 * time.Second,
-		KeepAlivePeriod: 8 * time.Second,
-		EnableDatagrams: true,
-	})
+	listener, err := quic.Listen(sock, tlsCfg, highBDPConfig())
 	if err != nil {
 		return nil, fmt.Errorf("punch: quic listen: %w", err)
 	}
@@ -296,6 +288,19 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 		return nil, fmt.Errorf("punch: quic accept: %w", err)
 	}
 	return &Result{Conn: conn, RemoteUDP: peer, Elapsed: time.Since(start)}, nil
+}
+
+// highBDPConfig tunes QUIC for long-fat links (e.g. carrier NAT paths at
+// 50-200ms RTT): larger receive windows and a longer idle budget so
+// large transfers don't stall on flow control or die mid-flight.
+func highBDPConfig() *quic.Config {
+	return &quic.Config{
+		MaxIdleTimeout:                     60 * time.Second,
+		KeepAlivePeriod:                    10 * time.Second,
+		EnableDatagrams:                    true,
+		InitialStreamReceiveWindow:     8 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 16 * 1024 * 1024,
+	}
 }
 
 // verifyPeerKey returns a certificate verifier that accepts exactly the

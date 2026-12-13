@@ -48,6 +48,11 @@ type Server struct {
 	// confirmation, keyed by the provider-side connection ID.
 	readyWait sync.Map
 
+	// relays maps visitor ConnIDs to their provider sessions so EOF
+	// signals can be forwarded across the bridge (smux has no wire-level
+	// half-close).
+	relays sync.Map // visitorConnID → *deviceSession (provider)
+
 	setupCode atomic.Pointer[string]
 
 	// cfgPath is the config file path; runtime settings changes are
@@ -437,6 +442,11 @@ func (s *Server) serveDeviceSession(sess transport.Link, device *store.Device, r
 			s.stat.UpdateDeviceStatus(device.ID, rep.Apps)
 		case protocol.TypeVisitorOpen:
 			go s.handleVisitorOpen(ds, frame)
+		case protocol.TypeHalfClose:
+			var hc protocol.HalfClose
+			if err := protocol.Unmarshal(frame.Body, &hc); err == nil {
+				s.halfCloseForVisitor(ds, hc.ConnID)
+			}
 		case protocol.TypePathReport:
 			var rep protocol.PathReport
 			if err := protocol.Unmarshal(frame.Body, &rep); err == nil {
@@ -598,8 +608,22 @@ func (s *Server) handleVisitorOpen(ds *deviceSession, f *protocol.Frame) {
 		_ = vStream.Close()
 		return
 	}
+	// Remember the bridge for EOF forwarding until it tears down.
+	s.relays.Store(open.ConnID, provider)
+	defer s.relays.Delete(open.ConnID)
+
 	s.stat.App(app.ID).ConnOpened()
 	pipeRelay(pStream, vStream, s.stat.App(app.ID))
+}
+
+// halfCloseForVisitor forwards a visitor-side EOF to the provider device
+// so echo flows can drain before the bridge is torn down.
+func (s *Server) halfCloseForVisitor(visitor *deviceSession, connID string) {
+	if v, ok := s.relays.Load(connID); ok {
+		if provider, ok := v.(*deviceSession); ok && provider != visitor {
+			_ = provider.sess.Send(protocol.TypeHalfClose, &protocol.HalfClose{ConnID: connID})
+		}
+	}
 }
 
 func portOf(bind string) string {

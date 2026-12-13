@@ -118,6 +118,29 @@ func (c *Client) pipeTCP(ctx context.Context, rt *appRuntime, stream net.Conn, c
 	rt.lastErr.Store("")
 	c.setLocalHealth(rt.spec.ID, true)
 
+	// EOF forwarding: when the visitor stops sending, half-close the
+	// LOCAL socket so echo-style applications flush their replies.
+	if connID != "" {
+		eofCh := make(chan struct{}, 1)
+		c.mu.Lock()
+		c.streamEOF[connID] = eofCh
+		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			delete(c.streamEOF, connID)
+			c.mu.Unlock()
+		}()
+		go func() {
+			select {
+			case <-eofCh:
+				if tc, ok := local.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			case <-ctx.Done():
+			}
+		}()
+	}
+
 	done := make(chan struct{}, 2)
 	go func() {
 		io.Copy(local, stream) //nolint:errcheck // stream close propagates
@@ -281,7 +304,7 @@ func (c *Client) handleVisitorConn(ctx context.Context, spec config.VisitorSpec,
 	// Direct path first: when an authorized peer link to the provider is
 	// up, the traffic skips the server relay entirely.
 	if direct := c.dialSTCPDirect(spec); direct != nil {
-		c.pipeVisitor(spec, conn, direct, "direct")
+		c.pipeVisitor(spec, conn, direct, "direct", "")
 		return
 	}
 	connID := newConnID()
@@ -308,30 +331,54 @@ func (c *Client) handleVisitorConn(ctx context.Context, spec config.VisitorSpec,
 		c.log.Warn("visitor stream never arrived", "visitor", spec.ID, "conn", connID)
 		return
 	}
-	c.pipeVisitor(spec, conn, remote, "relay")
+	c.pipeVisitor(spec, conn, remote, "relay", connID)
 }
 
-// pipeVisitor bridges the user connection and the remote path, logging
-// teardown details either way.
-func (c *Client) pipeVisitor(spec config.VisitorSpec, conn, remote net.Conn, via string) {
+// halfCloser is implemented by TCP connections and the QUIC stream
+// adapter; closing only the send direction lets echo-style flows finish
+// downloading after the upload completes.
+type halfCloser interface{ CloseWrite() error }
+
+// pipeVisitor bridges the user connection and the remote path with
+// half-close semantics: when the upload finishes, the remote's receive
+// direction sees EOF while the download keeps flowing until the remote
+// closes. Both sides are torn down only when the download completes (or
+// errors).
+func (c *Client) pipeVisitor(spec config.VisitorSpec, conn, remote net.Conn, via string, currentConnID string) {
 	defer remote.Close()
 	defer conn.Close()
 	c.log.Info("visitor path established", "visitor", spec.ID, "via", via)
 
-	done := make(chan struct{}, 2)
-	var upErr, downErr error
+	upDone := make(chan error, 1)
+	downDone := make(chan error, 1)
 	go func() {
-		_, upErr = io.Copy(remote, conn)
-		done <- struct{}{}
+		_, err := io.Copy(remote, conn)
+		if err == nil {
+			// Upload finished: signal EOF without killing the download.
+			// QUIC streams half-close natively; relayed smux streams get
+			// an explicit control signal the provider turns into a local
+			// TCP half-close.
+			if hc, ok := remote.(halfCloser); ok {
+				_ = hc.CloseWrite()
+			} else if lp := c.link.Load(); lp != nil {
+				_ = (*lp).Send(protocol.TypeHalfClose, &protocol.HalfClose{ConnID: currentConnID})
+			} else {
+				_ = remote.Close()
+			}
+			if hc, ok := conn.(halfCloser); ok {
+				_ = hc.CloseWrite()
+			}
+		}
+		upDone <- err
 	}()
 	go func() {
-		_, downErr = io.Copy(conn, remote)
-		done <- struct{}{}
+		_, err := io.Copy(conn, remote)
+		downDone <- err
 	}()
-	<-done // first direction finished: tear both down
+	upErr := <-upDone
+	downErr := <-downDone
 	_ = remote.Close()
 	_ = conn.Close()
-	<-done
 	c.log.Info("visitor path finished", "visitor", spec.ID, "via", via,
 		"user_to_remote", fmt.Sprintf("%v", upErr), "remote_to_user", fmt.Sprintf("%v", downErr))
 }

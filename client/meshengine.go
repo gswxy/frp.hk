@@ -164,13 +164,28 @@ func (c *Client) serveSTCPDirect(appID string, stream net.Conn) {
 	if _, err := stream.Write([]byte{1}); err != nil {
 		return
 	}
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(local, stream); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(stream, local); done <- struct{}{} }()
-	<-done
+	// Half-close aware piping: when the visitor stops sending, the local
+	// app sees EOF but its replies keep flowing back.
+	upDone := make(chan struct{}, 1)
+	downDone := make(chan struct{}, 1)
+	go func() {
+		_, _ = io.Copy(local, stream)
+		if hc, ok := stream.(halfCloser); ok {
+			_ = hc.CloseWrite()
+		}
+		if tc, ok := local.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		upDone <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(stream, local)
+		downDone <- struct{}{}
+	}()
+	<-upDone
+	<-downDone
 	_ = stream.Close()
 	_ = local.Close()
-	<-done
 }
 
 // dialSTCPDirect attempts a direct provider link for a visitor
