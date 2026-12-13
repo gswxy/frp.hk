@@ -28,6 +28,9 @@ const (
 // ValidKinds lists all supported kinds (used by validation and docs).
 func ValidKinds() []Kind { return []Kind{KindTCP, KindUDP, KindHTTP, KindTLS, KindSTCP} }
 
+// DefaultMeshMTU is the mesh default, sized to fit QUIC datagrams.
+func DefaultMeshMTU() int { return 1180 }
+
 // Health configures local health probing.
 type Health struct {
 	Enabled     bool `json:"enabled"`
@@ -49,6 +52,7 @@ type AppSpec struct {
 	Domains    []string `json:"domains,omitempty"`     // custom domains (http)
 	Secret     string   `json:"secret,omitempty"`      // stcp access secret
 	MaxMbps    int      `json:"max_mbps,omitempty"`    // per-connection bandwidth cap
+	P2PEnabled bool     `json:"p2p_enabled,omitempty"` // http: browser smart-direct acceleration
 	Health     Health   `json:"health,omitempty"`
 }
 
@@ -64,11 +68,58 @@ type VisitorSpec struct {
 	LocalPort      int    `json:"local_port"`
 }
 
+// MeshRoute is one subnet this device routes into the virtual network
+// (gateway mode). Other devices reach the subnet through this peer.
+type MeshRoute struct {
+	CIDR string `json:"cidr"`
+}
+
+// MeshPeer is one other device in the virtual network, as rendered by the
+// server. PubKey lets the device authenticate direct peer connections
+// without trusting the network path.
+type MeshPeer struct {
+	DeviceID  string      `json:"device_id"`
+	Name      string      `json:"name,omitempty"`
+	VirtualIP string      `json:"virtual_ip"`
+	PubKey    []byte      `json:"pubkey,omitempty"`
+	Routes    []MeshRoute `json:"routes,omitempty"` // subnets reachable via this peer
+}
+
+// MeshACLRule is one access-control entry. The default policy is allow
+// within the network (like most overlay VPNs); rules can restrict flows.
+type MeshACLRule struct {
+	SourcePeer string `json:"source_peer,omitempty"` // device id or "*"
+	DestCIDR   string `json:"dest_cidr,omitempty"`   // virtual or routed CIDR
+	Proto      string `json:"proto,omitempty"`       // "tcp" | "udp" | "icmp" | ""
+	Port       int    `json:"port,omitempty"`        // 0 = any
+	Action     string `json:"action"`                // "allow" | "deny"
+}
+
+// MeshSpec is the mesh portion of a device configuration. The server owns
+// the address plan; the client only consumes it.
+type MeshSpec struct {
+	Enabled    bool          `json:"enabled"`
+	NetworkID  string        `json:"network_id,omitempty"`
+	VirtualIP  string        `json:"virtual_ip,omitempty"` // this device's address
+	CIDR       string        `json:"cidr,omitempty"`       // the virtual subnet
+	MTU        int           `json:"mtu,omitempty"`        // default 1280
+	Peers      []MeshPeer    `json:"peers,omitempty"`
+	ACLs       []MeshACLRule `json:"acls,omitempty"`
+	// RelayOnly forces all mesh traffic through the server relay, e.g. when
+	// the administrator disables direct connections network-wide.
+	RelayOnly bool `json:"relay_only,omitempty"`
+}
+
 // Document is the full device configuration.
 type Document struct {
 	Version  int64         `json:"version"`
 	Apps     []AppSpec     `json:"apps"`
 	Visitors []VisitorSpec `json:"visitors,omitempty"`
+	Mesh     *MeshSpec     `json:"mesh,omitempty"`
+	// WebP2PKey verifies browser direct-connection tokens when smart
+	// direct is enabled for any local HTTP app. Distributed only over the
+	// authenticated control channel.
+	WebP2PKey string `json:"web_p2p_key,omitempty"`
 }
 
 var (
@@ -103,6 +154,67 @@ func (d *Document) Validate() error {
 			return fmt.Errorf("visitor %d: duplicate id %q", i, v.ID)
 		}
 		seenVisitors[v.ID] = true
+	}
+	if d.Mesh != nil {
+		if err := d.Mesh.validate(); err != nil {
+			return fmt.Errorf("mesh: %w", err)
+		}
+	}
+	return nil
+}
+
+// validate checks the mesh section. The server renders it, but clients
+// still verify before applying: a broken address plan must never make it
+// into the kernel routing table.
+func (m *MeshSpec) validate() error {
+	if !m.Enabled {
+		return nil
+	}
+	_, cidr, err := net.ParseCIDR(m.CIDR)
+	if err != nil {
+		return fmt.Errorf("invalid network cidr %q", m.CIDR)
+	}
+	if m.VirtualIP != "" {
+		ip := net.ParseIP(m.VirtualIP)
+		if ip == nil || !cidr.Contains(ip) {
+			return fmt.Errorf("virtual ip %q outside network %q", m.VirtualIP, m.CIDR)
+		}
+	}
+	if m.MTU != 0 && (m.MTU < 576 || m.MTU > 9000) {
+		return fmt.Errorf("mtu %d out of range", m.MTU)
+	}
+	seen := map[string]bool{}
+	for _, p := range m.Peers {
+		if !idRe.MatchString(p.DeviceID) {
+			return fmt.Errorf("peer %q: invalid id", p.DeviceID)
+		}
+		if seen[p.DeviceID] {
+			return fmt.Errorf("peer %q: duplicate", p.DeviceID)
+		}
+		seen[p.DeviceID] = true
+		if ip := net.ParseIP(p.VirtualIP); ip == nil || !cidr.Contains(ip) {
+			return fmt.Errorf("peer %s: virtual ip %q outside network", p.DeviceID, p.VirtualIP)
+		}
+		if len(p.PubKey) != 0 && len(p.PubKey) != 32 {
+			return fmt.Errorf("peer %s: pubkey must be 32 bytes", p.DeviceID)
+		}
+		for _, r := range p.Routes {
+			if _, _, err := net.ParseCIDR(r.CIDR); err != nil {
+				return fmt.Errorf("peer %s: invalid route %q", p.DeviceID, r.CIDR)
+			}
+		}
+	}
+	for i, r := range m.ACLs {
+		if r.DestCIDR != "" {
+			if _, _, err := net.ParseCIDR(r.DestCIDR); err != nil {
+				return fmt.Errorf("acl %d: invalid cidr %q", i, r.DestCIDR)
+			}
+		}
+		switch r.Action {
+		case "allow", "deny":
+		default:
+			return fmt.Errorf("acl %d: action must be allow or deny", i)
+		}
 	}
 	return nil
 }

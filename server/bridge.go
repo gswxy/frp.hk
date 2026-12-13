@@ -41,6 +41,12 @@ type pipeCloser interface {
 	Close() error
 }
 
+// pipePair bridges two streams without traffic accounting (peer relays
+// keep their own counters on the devices).
+func pipePair(a, b net.Conn) {
+	pipeBidir(a, a, a, b, b, b, nil)
+}
+
 // pipeBidir copies a↔b. As soon as EITHER direction finishes (EOF or
 // error), both sides are closed so the other direction cannot block
 // forever on a peer that will never send again; the second copy then

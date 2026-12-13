@@ -37,9 +37,27 @@ type ServerConfig struct {
 	TCPPortRange [2]int `toml:"tcp_port_range"`
 	// UDPPortRange mirrors TCPPortRange for UDP applications.
 	UDPPortRange [2]int `toml:"udp_port_range"`
+	// PunchPort is the UDP port for NAT probing and browser STUN; the
+	// next port is the second mapping probe and ConePort the full-cone
+	// test echo. Zero disables the direct-connection surface.
+	PunchPort int `toml:"punch_port"`
+	// QuicBind optionally accepts device control sessions over QUIC
+	// (host:port, UDP). Empty keeps the TLS+TCP control plane only.
+	QuicBind string `toml:"quic_bind"`
+	// RelayOnly disables device-to-device direct connections; every peer
+	// flow is relayed through this server.
+	RelayOnly bool `toml:"relay_only"`
 	// ACMEEmail enables automatic HTTPS via Let's Encrypt for the
 	// configured domains when set; empty disables ACME.
 	ACMEEmail string `toml:"acme_email"`
+}
+
+// ConePort derives the full-cone test echo port from PunchPort.
+func (sc *ServerConfig) ConePort() int {
+	if sc.PunchPort <= 0 {
+		return 0
+	}
+	return sc.PunchPort + 2
 }
 
 // LogConfig controls logging verbosity.
@@ -59,6 +77,9 @@ func DefaultConfig() *Config {
 			SubdomainHost:  "",
 			TCPPortRange:   [2]int{10000, 30000},
 			UDPPortRange:   [2]int{10000, 30000},
+			PunchPort:      7001,
+			QuicBind:       "",
+			RelayOnly:      false,
 			ACMEEmail:      "",
 		},
 		Log: LogConfig{Level: "info"},

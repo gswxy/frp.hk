@@ -34,6 +34,11 @@ type Server struct {
 	sessions *SessionRegistry
 	pub      *PublicManager
 	stat     *Stats
+	paths    *PathBook
+	peers    *PeerHub
+	webaccel *WebAccel
+	meshMgr  *MeshManager
+	udp      *UDPPlane
 
 	certHolder  atomic.Pointer[tls.Certificate]
 	fingerprint string
@@ -78,6 +83,11 @@ func New(cfg *Config, log *slog.Logger) (*Server, error) {
 		return nil, err
 	}
 	s.pub = NewPublicManager(s)
+	s.paths = NewPathBook()
+	s.peers = NewPeerHub(s)
+	s.meshMgr = newMeshManager(s)
+	s.webaccel = NewWebAccel(s)
+	s.udp = NewUDPPlane(s)
 	logRelayEnd = func(what string, firstErr, secondErr error) {
 		log.Info("relay ended", "what", what,
 			"visitor_to_app", fmt.Sprintf("%v", firstErr),
@@ -100,6 +110,9 @@ func (s *Server) Close() {
 	s.sessions.CloseAll("server shutting down")
 	if s.pub != nil {
 		s.pub.Close()
+	}
+	if s.udp != nil {
+		s.udp.Close()
 	}
 	_ = s.st.Close()
 }
@@ -142,9 +155,13 @@ func (s *Server) Run(ctx context.Context) error {
 	s.ctrlLn = ln
 	s.log.Info("control plane listening", "addr", s.cfg.Server.Bind)
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go s.acceptControl(errCh)
 	if err := s.startWeb(ctx, errCh); err != nil {
+		return err
+	}
+	// Hybrid kernel UDP surface: NAT probing, browser STUN, QUIC control.
+	if err := s.udp.Start(); err != nil {
 		return err
 	}
 	// Public vhost front doors (HTTP/HTTPS by Host); harmless when the
@@ -192,6 +209,11 @@ func (s *Server) handleDeviceConn(conn net.Conn) error {
 		return err
 	}
 	defer sess.Close()
+	return s.serveLink(sess)
+}
+
+// serveLink runs the first-frame handshake on an accepted transport.
+func (s *Server) serveLink(sess transport.Link) error {
 	ctrl, err := sess.AcceptControl()
 	if err != nil {
 		return err
@@ -216,7 +238,7 @@ func (s *Server) handleDeviceConn(conn net.Conn) error {
 }
 
 // handleEnroll binds a new device using a one-time token.
-func (s *Server) handleEnroll(sess *transport.Session, f *protocol.Frame) error {
+func (s *Server) handleEnroll(sess transport.Link, f *protocol.Frame) error {
 	var req protocol.EnrollRequest
 	if err := protocol.Unmarshal(f.Body, &req); err != nil {
 		return err
@@ -291,7 +313,7 @@ func deviceDisplayName(name, platform, arch string) string {
 }
 
 // handleAuth authenticates an enrolled device and serves its session.
-func (s *Server) handleAuth(sess *transport.Session, f *protocol.Frame) error {
+func (s *Server) handleAuth(sess transport.Link, f *protocol.Frame) error {
 	var req protocol.AuthRequest
 	if err := protocol.Unmarshal(f.Body, &req); err != nil {
 		return err
@@ -364,7 +386,7 @@ func (s *Server) handleAuth(sess *transport.Session, f *protocol.Frame) error {
 }
 
 // serveDeviceSession is the steady-state control loop for one device.
-func (s *Server) serveDeviceSession(sess *transport.Session, device *store.Device, req protocol.AuthRequest) error {
+func (s *Server) serveDeviceSession(sess transport.Link, device *store.Device, req protocol.AuthRequest) error {
 	ds := newDeviceSession(sess, device.ID, req.ConfigVersion)
 	if prev := s.sessions.Replace(ds); prev != nil {
 		// A second live connection for the same device replaces the first;
@@ -374,9 +396,15 @@ func (s *Server) serveDeviceSession(sess *transport.Session, device *store.Devic
 	s.pub.OnDeviceOnline(device.ID)
 	defer func() {
 		s.pub.OnDeviceOffline(device.ID)
+		s.paths.Forget(device.ID)
+		s.peers.DeviceOffline(device.ID)
 		s.sessions.Remove(device.ID, ds)
 		s.log.Info("device offline", "device", device.ID, "name", device.Name)
 	}()
+
+	// Inbound device streams (peer relay attachments) arrive on the same
+	// multiplexer; route them to the peer hub.
+	go s.acceptDeviceStreams(ds)
 
 	for {
 		frame, err := sess.Recv()
@@ -407,6 +435,24 @@ func (s *Server) serveDeviceSession(sess *transport.Session, device *store.Devic
 			s.stat.UpdateDeviceStatus(device.ID, rep.Apps)
 		case protocol.TypeVisitorOpen:
 			go s.handleVisitorOpen(ds, frame)
+		case protocol.TypePathReport:
+			var rep protocol.PathReport
+			if err := protocol.Unmarshal(frame.Body, &rep); err == nil {
+				s.paths.Update(device.ID, &rep)
+				s.stat.UpdatePathFull(device.ID, &rep)
+			}
+		case protocol.TypePeerNegotiate:
+			go s.peers.HandleNegotiate(ds, frame)
+		case protocol.TypePeerState:
+			var ps protocol.PathStateReport
+			if err := protocol.Unmarshal(frame.Body, &ps); err == nil {
+				s.stat.UpdatePeerStates(device.ID, ps.Peers)
+			}
+		case protocol.TypeWebStat:
+			var ws protocol.WebStat
+			if err := protocol.Unmarshal(frame.Body, &ws); err == nil {
+				s.webaccel.RecordStat(device.ID, &ws)
+			}
 		case protocol.TypeDataReady:
 			var dr protocol.DataReady
 			if err := protocol.Unmarshal(frame.Body, &dr); err == nil {
@@ -426,6 +472,46 @@ func (s *Server) serveDeviceSession(sess *transport.Session, device *store.Devic
 		default:
 			// Unknown types are ignored for forward compatibility.
 		}
+	}
+}
+
+// acceptDeviceStreams consumes streams devices OPEN toward the server.
+// Today the only producer is the peer relay fallback: a device attaches a
+// stream tagged with the RelayID from its grant, and the hub matches the
+// two halves.
+func (s *Server) acceptDeviceStreams(ds *deviceSession) {
+	for {
+		stream, err := ds.sess.AcceptStream()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					s.log.Error("panic in device stream handler", "device", ds.deviceID)
+					_ = stream.Close()
+				}
+			}()
+			hdrFrame, err := protocol.ReadFrame(stream)
+			if err != nil {
+				_ = stream.Close()
+				return
+			}
+			if hdrFrame.Type != protocol.TypeDataHeader {
+				_ = stream.Close()
+				return
+			}
+			var h protocol.DataHeader
+			if err := protocol.Unmarshal(hdrFrame.Body, &h); err != nil {
+				_ = stream.Close()
+				return
+			}
+			if h.RelayID != "" && h.Peer != "" {
+				s.peers.AttachRelay(ds.deviceID, h.RelayID, stream)
+				return // ownership transferred to the bridge
+			}
+			_ = stream.Close()
+		}()
 	}
 }
 

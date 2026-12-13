@@ -48,6 +48,13 @@ const (
 	TypeVisitorReply                     // server → visitor client
 	TypeDataReady                        // provider client → server: local dial result
 	TypeDataHeader                       // first frame on every data stream
+	TypePathReport                       // client → server: connectivity + NAT snapshot
+	TypePeerNegotiate                    // client → server: request direct path to a peer
+	TypePeerGrant                        // server → client: punch/relay coordination
+	TypePeerSignal                       // both ways: QUIC/P2P establishment signals
+	TypePeerState                        // client → server: direct link health
+	TypeWebSignal                        // server → client: browser WebRTC signaling
+	TypeWebStat                          // client → server: browser direct stats
 )
 
 // String names a message type (used in logs).
@@ -57,6 +64,8 @@ func (t MsgType) String() string {
 		"auth_challenge", "auth_proof", "auth_reply", "config_sync",
 		"config_ack", "status_report", "heartbeat_ping", "heartbeat_pong",
 		"visitor_open", "visitor_reply", "data_ready", "data_header",
+		"path_report", "peer_negotiate", "peer_grant", "peer_signal",
+		"peer_state", "web_signal", "web_stat",
 	}
 	if int(t) < len(names) && t > 0 {
 		return names[t-1]
@@ -139,6 +148,9 @@ type DataHeader struct {
 	AppID   string `json:"app,omitempty"`
 	ConnID  string `json:"conn,omitempty"`
 	Visitor string `json:"visitor,omitempty"` // set for visitor-side streams
+	Peer    string `json:"peer,omitempty"`    // server-relayed peer stream: other device
+	RelayID string `json:"relay,omitempty"`   // correlation id for peer relay bridges
+	Mesh    bool   `json:"mesh,omitempty"`    // stream carries mesh datagrams
 }
 
 // UDPFrame is one datagram carried over a UDP data stream. It uses a

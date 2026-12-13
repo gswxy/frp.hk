@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -39,6 +40,7 @@ func (s *Server) buildConfig(deviceID string) ([]byte, error) {
 			Domains:    a.Domains,
 			Secret:     "", // secrets are distributed only on app creation responses
 			MaxMbps:    a.MaxMbps,
+			P2PEnabled: a.P2PEnabled,
 			Health:     config.Health{Enabled: a.HealthEnabled, IntervalSec: a.HealthInterval},
 		})
 	}
@@ -59,6 +61,20 @@ func (s *Server) buildConfig(deviceID string) ([]byte, error) {
 			BindAddr:       v.BindAddr,
 			LocalPort:      v.LocalPort,
 		})
+	}
+	// Mesh section: rendered for member devices when the network is on.
+	if m := s.meshMgr.Render(deviceID); m != nil {
+		doc.Mesh = m
+	}
+	// Browser smart-direct token key: only when some local HTTP app uses
+	// it (keeps unrelated documents free of secrets).
+	for _, a := range doc.Apps {
+		if a.Kind == config.KindHTTP && a.P2PEnabled {
+			if key, err := s.webaccel.p2pKey(); err == nil {
+				doc.WebP2PKey = base64.RawStdEncoding.EncodeToString(key)
+			}
+			break
+		}
 	}
 	return config.MarshalDocument(&doc)
 }

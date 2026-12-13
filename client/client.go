@@ -30,6 +30,13 @@ type ClientConfig struct {
 	StateDir    string `toml:"state_dir"`   // identity + last-good config storage
 	Name        string `toml:"name"`        // display name used at enrollment
 	LogLevel    string `toml:"log_level"`
+	// Transport selects the control-plane wire: "tcp" (TLS+TCP, default)
+	// or "quic" (QUIC/UDP) when the server enables it.
+	Transport string `toml:"transport,omitempty"`
+	// P2P enables direct device-to-device paths (hole punching with relay
+	// fallback). Direct paths are only ever used after server
+	// authorization.
+	P2P bool `toml:"p2p,omitempty"`
 }
 
 // state is the persisted device identity and last-known-good configuration.
@@ -49,16 +56,22 @@ type Client struct {
 	ident *auth.Identity
 	st    state
 
-	sess atomic.Pointer[transport.Session]
+	link atomic.Pointer[transport.Link]
 	wg   sync.WaitGroup
 
 	mu             sync.Mutex
 	active         map[string]*appRuntime
 	visitors       map[string]*visitorRuntime
-	pending        map[string]chan net.Conn     // visitor ConnID → awaiting local conn
-	visitorStreams map[string]*transport.Stream // streams that arrived early
+	pending        map[string]chan net.Conn // visitor ConnID → awaiting local conn
+	visitorStreams map[string]net.Conn      // streams that arrived early
 
 	healthState map[string]bool // appID → last LocalOK
+
+	// hybrid kernel subsystems (nil until first connect when P2P is on)
+	path    *pathAgent
+	peers   *peerManager
+	mesh    *meshEngine
+	webprov *webProvider
 }
 
 // New creates a client bound to a state directory.
@@ -72,10 +85,18 @@ func New(cfg ClientConfig, log *slog.Logger) (*Client, error) {
 		active:         make(map[string]*appRuntime),
 		visitors:       make(map[string]*visitorRuntime),
 		pending:        make(map[string]chan net.Conn),
-		visitorStreams: make(map[string]*transport.Stream),
+		visitorStreams: make(map[string]net.Conn),
 		healthState:    make(map[string]bool),
 	}
-	return c, c.loadState()
+	if err := c.loadState(); err != nil {
+		return nil, err
+	}
+	c.path = &pathAgent{c: c}
+	c.peers = newPeerManager(c)
+	c.mesh = newMeshEngine(c)
+	c.webprov = newWebProvider(c)
+	c.peers.SetMeshSink(c.mesh.SetPeerConn)
+	return c, nil
 }
 
 func (c *Client) loadState() error {
@@ -114,6 +135,28 @@ func (c *Client) saveState() error {
 func (c *Client) keyPath() string   { return c.cfg.StateDir + "/device.key" }
 func (c *Client) statePath() string { return c.cfg.StateDir + "/state.json" }
 
+// probePort is the server's UDP probe port, derived from the control
+// port (probe = control+1 by the default server config). The server also
+// reports it inside auth replies when it differs.
+var defaultProbeOffset = 1
+
+func (c *Client) probePort() int {
+	_, p, err := net.SplitHostPort(c.cfg.Server)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, ch := range p {
+		if ch < '0' || ch > '9' {
+			return 0
+		}
+		n = n*10 + int(ch-'0')
+	}
+	return n + defaultProbeOffset
+}
+
+func (c *Client) version() string { return version.Full() }
+
 // Enrolled reports whether the device has completed enrollment.
 func (c *Client) Enrolled() bool {
 	return c.st.DeviceID != "" && c.st.Fingerprint != ""
@@ -138,6 +181,7 @@ func (c *Client) Run(ctx context.Context) error {
 		case errors.Is(err, errRevoked):
 			return fmt.Errorf("client: this device has been revoked on the server; unenroll it or remove the state directory: %w", err)
 		case err != nil:
+			// Network changed while we were down? Retry immediately.
 			c.log.Warn("connection lost, retrying", "after", backoff, "err", err)
 		}
 		// Jittered exponential backoff prevents reconnect storms.
@@ -162,27 +206,22 @@ func (c *Client) connectOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	dialer := net.Dialer{Timeout: 15 * time.Second}
-	raw, err := dialer.DialContext(ctx, "tcp", c.cfg.Server)
-	if err != nil {
-		return fmt.Errorf("dial server: %w", err)
+
+	var sess transport.Link
+	if c.cfg.Transport == "quic" {
+		sess, err = transport.DialQuic(ctx, c.cfg.Server, tlsCfg)
+	} else {
+		sess, err = c.dialTCP(ctx, tlsCfg)
 	}
-	tlsConn := tls.Client(raw, tlsCfg)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		_ = raw.Close()
-		return fmt.Errorf("tls handshake: %w", err)
-	}
-	sess, err := transport.DialSession(tlsConn)
 	if err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
-	if !c.sess.CompareAndSwap(nil, sess) {
+	if !c.link.CompareAndSwap(nil, &sess) {
 		_ = sess.Close()
 		return nil // a newer connection exists; exit quietly
 	}
 	defer func() {
-		c.sess.CompareAndSwap(sess, nil)
+		c.link.CompareAndSwap(&sess, nil)
 		_ = sess.Close()
 	}()
 
@@ -223,7 +262,7 @@ func (c *Client) connectOnce(ctx context.Context) error {
 		}
 		return fmt.Errorf("authentication failed: %s", reply.Code)
 	}
-	c.log.Info("connected", "server", c.cfg.Server, "device", c.st.DeviceID)
+	c.log.Info("connected", "server", c.cfg.Server, "device", c.st.DeviceID, "transport", sess.Transport())
 
 	// Apply any configuration the server delivered with the auth reply.
 	if len(reply.Config) > 0 && reply.ConfigVersion != c.st.ConfigVersion {
@@ -241,10 +280,43 @@ func (c *Client) connectOnce(ctx context.Context) error {
 	return c.serve(ctx, sess)
 }
 
+// dialTCP establishes the default TLS+TCP control connection.
+func (c *Client) dialTCP(ctx context.Context, tlsCfg *tls.Config) (transport.Link, error) {
+	dialer := net.Dialer{Timeout: 15 * time.Second}
+	raw, err := dialer.DialContext(ctx, "tcp", c.cfg.Server)
+	if err != nil {
+		return nil, fmt.Errorf("dial server: %w", err)
+	}
+	tlsConn := tls.Client(raw, tlsCfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("tls handshake: %w", err)
+	}
+	sess, err := transport.DialSession(tlsConn)
+	if err != nil {
+		_ = tlsConn.Close()
+		return nil, err
+	}
+	return sess, nil
+}
+
 // serve runs the control loop and stream accept loop until the session
 // dies or ctx is cancelled.
-func (c *Client) serve(ctx context.Context, sess *transport.Session) error {
+func (c *Client) serve(ctx context.Context, sess transport.Link) error {
+	kctx, kcancel := context.WithCancel(ctx)
+	defer kcancel()
 	done := make(chan error, 2)
+
+	// Hybrid kernel: path discovery + direct links while connected.
+	if c.cfg.P2P {
+		c.wg.Add(2)
+		go func() { defer c.wg.Done(); c.path.run(kctx, sess) }()
+		go func() { defer c.wg.Done(); c.peers.pingLoop(kctx) }()
+		c.wg.Add(1)
+		go func() { defer c.wg.Done(); c.peers.Run(kctx, sess) }()
+		c.wg.Add(1)
+		go func() { defer c.wg.Done(); c.webprov.Run(kctx) }()
+	}
 
 	go func() {
 		for {
@@ -286,11 +358,13 @@ func (c *Client) serve(ctx context.Context, sess *transport.Session) error {
 	}()
 
 	err := <-done
+	kcancel()
+	c.peers.Shutdown()
 	c.teardownAll()
 	return err
 }
 
-func (c *Client) handleControlFrame(ctx context.Context, sess *transport.Session, f *protocol.Frame) error {
+func (c *Client) handleControlFrame(ctx context.Context, sess transport.Link, f *protocol.Frame) error {
 	switch f.Type {
 	case protocol.TypeConfigSync:
 		var sync protocol.ConfigSync
@@ -302,6 +376,20 @@ func (c *Client) handleControlFrame(ctx context.Context, sess *transport.Session
 		}
 		return nil
 	case protocol.TypeHeartbeatPong:
+		return nil
+	case protocol.TypePeerGrant:
+		var g protocol.PeerGrant
+		if err := protocol.Unmarshal(f.Body, &g); err != nil {
+			return err
+		}
+		go c.peers.HandleGrant(ctx, sess, &g)
+		return nil
+	case protocol.TypeWebSignal:
+		var sig protocol.WebSignal
+		if err := protocol.Unmarshal(f.Body, &sig); err != nil {
+			return err
+		}
+		go c.webprov.HandleSignal(ctx, sess, &sig)
 		return nil
 	case protocol.TypeVisitorReply:
 		var rep protocol.VisitorReply

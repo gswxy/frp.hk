@@ -29,6 +29,8 @@ type App struct {
 	Domains        []string
 	SecretHash     string
 	MaxMbps        int
+	P2PEnabled     bool // http: browser smart-direct acceleration
+	P2PHideOrigin  bool // http: refuse direct when the origin must stay hidden
 	HealthEnabled  bool
 	HealthInterval int
 	Enabled        bool

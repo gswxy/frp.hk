@@ -26,6 +26,10 @@ func MuxConfig() *smux.Config {
 // Stream aliases the multiplexer's stream type.
 type Stream = smux.Stream
 
+// MuxSession exposes the underlying multiplexer for callers that need
+// stream-level control beyond the Link interface.
+func (s *Session) MuxSession() *smux.Session { return s.sess }
+
 // Session wraps one multiplexed connection between a device and the server.
 //
 // Stream layout:
@@ -92,12 +96,12 @@ func (s *Session) AcceptControl() (net.Conn, error) {
 }
 
 // AcceptStream returns the next server-opened data stream.
-func (s *Session) AcceptStream() (*smux.Stream, error) {
+func (s *Session) AcceptStream() (net.Conn, error) {
 	return s.sess.AcceptStream()
 }
 
 // OpenStream opens a data stream toward the device and writes the header.
-func (s *Session) OpenStream(hdr *protocol.DataHeader) (*smux.Stream, error) {
+func (s *Session) OpenStream(hdr *protocol.DataHeader) (net.Conn, error) {
 	stream, err := s.sess.OpenStream()
 	if err != nil {
 		return nil, fmt.Errorf("transport: open data stream: %w", err)

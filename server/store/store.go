@@ -125,6 +125,11 @@ var migrations = []string{
 		expires_at INTEGER NOT NULL
 	);
 	`,
+	// v3: browser smart-direct (web P2P) app settings
+	`
+	ALTER TABLE apps ADD COLUMN p2p_enabled INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE apps ADD COLUMN p2p_hide_origin INTEGER NOT NULL DEFAULT 0;
+	`,
 }
 
 func (s *sqliteDB) migrate() error {

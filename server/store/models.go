@@ -95,14 +95,14 @@ func (s *sqliteDB) DeleteDevice(id string) error {
 // App is one published application.
 
 const appCols = `id, device_id, name, kind, local_addr, remote_port, subdomain, domains,
-	secret_hash, max_mbps, health_enabled, health_interval, enabled, created_at, updated_at`
+	secret_hash, max_mbps, p2p_enabled, p2p_hide_origin, health_enabled, health_interval, enabled, created_at, updated_at`
 
 func scanApp(row interface{ Scan(...any) error }) (*App, error) {
 	var a App
 	var domains string
-	var enabled, health int
+	var enabled, health, p2p, hideOrigin int
 	err := row.Scan(&a.ID, &a.DeviceID, &a.Name, &a.Kind, &a.LocalAddr, &a.RemotePort,
-		&a.SubDomain, &domains, &a.SecretHash, &a.MaxMbps, &health, &a.HealthInterval,
+		&a.SubDomain, &domains, &a.SecretHash, &a.MaxMbps, &p2p, &hideOrigin, &health, &a.HealthInterval,
 		&enabled, &a.CreatedAt, &a.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -115,6 +115,8 @@ func scanApp(row interface{ Scan(...any) error }) (*App, error) {
 	}
 	a.Enabled = enabled == 1
 	a.HealthEnabled = health == 1
+	a.P2PEnabled = p2p == 1
+	a.P2PHideOrigin = hideOrigin == 1
 	return &a, nil
 }
 
@@ -124,10 +126,10 @@ func (s *sqliteDB) CreateApp(a *App) error {
 	a.CreatedAt, a.UpdatedAt = now, now
 	domains, _ := json.Marshal(a.Domains)
 	_, err := s.db.Exec(`INSERT INTO apps(`+appCols+`)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
 		a.ID, a.DeviceID, a.Name, a.Kind, a.LocalAddr, a.RemotePort, a.SubDomain,
-		string(domains), a.SecretHash, a.MaxMbps, boolInt(a.HealthEnabled),
-		a.HealthInterval, now, now)
+		string(domains), a.SecretHash, a.MaxMbps, boolInt(a.P2PEnabled), boolInt(a.P2PHideOrigin),
+		boolInt(a.HealthEnabled), a.HealthInterval, now, now)
 	return err
 }
 
@@ -168,11 +170,11 @@ func (s *sqliteDB) UpdateApp(a *App) error {
 	a.UpdatedAt = time.Now().Unix()
 	domains, _ := json.Marshal(a.Domains)
 	_, err := s.db.Exec(`UPDATE apps SET name=?, kind=?, local_addr=?, remote_port=?,
-		subdomain=?, domains=?, secret_hash=?, max_mbps=?, health_enabled=?,
-		health_interval=?, enabled=?, updated_at=? WHERE id=?`,
+		subdomain=?, domains=?, secret_hash=?, max_mbps=?, p2p_enabled=?,
+		p2p_hide_origin=?, health_enabled=?, health_interval=?, enabled=?, updated_at=? WHERE id=?`,
 		a.Name, a.Kind, a.LocalAddr, a.RemotePort, a.SubDomain, string(domains),
-		a.SecretHash, a.MaxMbps, boolInt(a.HealthEnabled), a.HealthInterval,
-		boolInt(a.Enabled), a.UpdatedAt, a.ID)
+		a.SecretHash, a.MaxMbps, boolInt(a.P2PEnabled), boolInt(a.P2PHideOrigin),
+		boolInt(a.HealthEnabled), a.HealthInterval, boolInt(a.Enabled), a.UpdatedAt, a.ID)
 	return err
 }
 

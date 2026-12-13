@@ -9,14 +9,14 @@ import (
 
 // deviceSession is one live, authenticated device connection.
 type deviceSession struct {
-	sess     *transport.Session
+	sess     transport.Link
 	deviceID string
 
 	applied atomic.Int64
 	rttMs   atomic.Int64
 }
 
-func newDeviceSession(sess *transport.Session, deviceID string, appliedVersion int64) *deviceSession {
+func newDeviceSession(sess transport.Link, deviceID string, appliedVersion int64) *deviceSession {
 	ds := &deviceSession{sess: sess, deviceID: deviceID}
 	ds.applied.Store(appliedVersion)
 	return ds

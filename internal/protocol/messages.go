@@ -22,6 +22,20 @@ const (
 	CodeVisitorDenied    = "visitor.denied"
 	CodeServerBusy       = "server.busy"
 	CodeInternal         = "internal.error"
+	CodeP2PDenied        = "p2p.denied"   // direct connection not allowed for this pairing
+	CodeP2PUnavailable   = "p2p.unavailable" // peer cannot do direct connections right now
+)
+
+// NAT classes reported in PathReport. The classification intentionally
+// stays coarse: it only needs to answer "how likely is UDP hole punching
+// with this peer", not paint a full NAT taxonomy.
+const (
+	NATPublic         = "public"          // own address is the public endpoint
+	NATFullCone       = "full_cone"       // same mapping, accepts any source (easy)
+	NATRestrictedCone = "restricted_cone" // same mapping, accepts any port from contacted hosts
+	NATPortRestricted = "port_restricted" // same mapping, source port must match (common, punchable)
+	NATSymmetric      = "symmetric"       // per-destination mapping (hard, needs birthday tricks)
+	NATUnknown        = "unknown"
 )
 
 // ErrorBody is the payload of a TypeError frame.
@@ -152,3 +166,101 @@ type DataReady struct {
 	OK      bool   `json:"ok"`
 	Message string `json:"message,omitempty"`
 }
+
+// ---- hybrid kernel: path discovery, direct links, web P2P -----------------
+
+// PathReport is the client's connectivity snapshot. PublicV4/PublicV6 are
+// the endpoints the server observed on the UDP probe socket; Candidates
+// are local interface addresses usable on a shared LAN. NATClass uses the
+// coarse classes above.
+type PathReport struct {
+	HasV4        bool     `json:"has_v4"`
+	HasV6        bool     `json:"has_v6"`
+	PublicV4     string   `json:"public_v4,omitempty"` // ip:port as seen by the server
+	PublicV6     string   `json:"public_v6,omitempty"`
+	NATClass     string   `json:"nat_class,omitempty"`
+	Candidates   []string `json:"candidates,omitempty"` // host candidates (LAN addresses)
+	ClientVersion string `json:"client_version,omitempty"`
+}
+
+// PeerNegotiate asks the server to set up a direct path to another device
+// for one purpose. The server decides whether both sides may try hole
+// punching, must use the server relay, or are refused outright.
+type PeerNegotiate struct {
+	PeerID  string `json:"peer_id"`
+	Purpose string `json:"purpose"` // "stcp" or "mesh"
+	AppID   string `json:"app,omitempty"`   // stcp: target application
+	Token   string `json:"token,omitempty"` // stcp: reuse pairing proof
+}
+
+// PeerGrant is the server's coordination decision, sent to both devices.
+// Direct mode carries everything the peers need to authenticate each
+// other; relay mode pre-provisions a bridge so either side can attach a
+// stream and be matched with its counterpart.
+type PeerGrant struct {
+	GrantID     string   `json:"grant_id"`
+	PeerID      string   `json:"peer_id"` // the OTHER device
+	Purpose     string   `json:"purpose"`
+	AppID       string   `json:"app,omitempty"` // stcp provider-side allowlist
+	Mode        string   `json:"mode"` // "direct", "relay" or "deny"
+	Reason      string   `json:"reason,omitempty"`
+	PeerPubKey  []byte   `json:"peer_pub_key,omitempty"`
+	PeerCandidates []string `json:"peer_candidates,omitempty"`
+	MyObserved  []string `json:"my_observed,omitempty"` // this device as seen by the server
+	RelayID     string   `json:"relay_id,omitempty"`    // relay: stream correlation id
+	ExpiresAt   int64    `json:"expires_at"`            // grant validity window (unix)
+	// WebRTC answer-side only: browser session this grant belongs to.
+	WebSession string `json:"web_session,omitempty"`
+}
+
+// PeerPunch is the signed UDP packet exchanged between devices during
+// hole punching (framed binary, not JSON — see punch package). It is
+// defined here so both sides agree on the signing input.
+type PeerPunch struct {
+	Magic   string // "FRPHPUNCH1"
+	Sender  string // sender device id
+	GrantID string
+	Nonce   []byte
+}
+
+// PeerState reports one direct link's health to the server so the console
+// can show the truth about connection paths.
+type PeerState struct {
+	PeerID   string `json:"peer_id"`
+	Purpose  string `json:"purpose"`
+	Path     string `json:"path"` // "direct" | "relay" | "quic"
+	RTTms    int    `json:"rtt_ms,omitempty"`
+	BytesIn  int64  `json:"bytes_in,omitempty"`
+	BytesOut int64  `json:"bytes_out,omitempty"`
+	State    string `json:"state"` // "up" | "down" | "fallback"
+	Reason   string `json:"reason,omitempty"`
+}
+
+// PathStateReport carries all direct-link states from one device.
+type PathStateReport struct {
+	Peers []PeerState `json:"peers"`
+}
+
+// WebSignal relays WebRTC signaling between the server and the provider
+// device for browser-initiated direct connections. SDP messages are
+// opaque blobs from the device's perspective.
+type WebSignal struct {
+	SessionID string `json:"session_id"`
+	AppID     string `json:"app_id"`
+	Kind      string `json:"kind"` // "offer" | "answer"
+	SDP       string `json:"sdp,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// WebStat reports browser direct-connection statistics from a provider
+// device. All numbers come from real traffic counters.
+type WebStat struct {
+	AppID        string `json:"app_id"`
+	Sessions     int64  `json:"sessions"`      // direct sessions opened
+	Failed       int64  `json:"failed"`        // negotiations that fell back
+	Active       int    `json:"active"`        // currently open direct channels
+	BytesDirect  int64  `json:"bytes_direct"`  // served over direct channels
+	RTTms        int    `json:"rtt_ms,omitempty"`
+	LastFallback string `json:"last_fallback,omitempty"` // why the last session fell back
+}
+

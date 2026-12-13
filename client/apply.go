@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -95,11 +96,28 @@ func (c *Client) applyDocument(ctx context.Context, version int64, payload []byt
 		c.visitors[id] = rt
 	}
 
+	// Mesh section: applied outside the app/visitor maps; a failure is
+	// reported like any other app error while the rest keeps running.
+	if err := c.mesh.Apply(doc.Mesh); err != nil {
+		applyErrs = append(applyErrs, protocol.AppError{
+			ID: "mesh", Code: protocol.CodeConfigInvalid, Message: err.Error(),
+		})
+	}
+
 	// Persist last-good only after the document applied.
 	c.st.ConfigVersion = version
 	c.st.Config = json.RawMessage(payload)
 	if err := c.saveState(); err != nil {
 		c.log.Warn("persist state failed", "err", err)
+	}
+
+	// Browser smart-direct key (present only when some HTTP app uses it).
+	if doc.WebP2PKey != "" {
+		if raw, derr := base64.RawStdEncoding.DecodeString(doc.WebP2PKey); derr == nil {
+			c.webprov.SetKey(raw)
+		}
+	} else {
+		c.webprov.SetKey(nil)
 	}
 
 	c.ackConfig(version, true, applyErrs)
@@ -110,6 +128,7 @@ func (c *Client) applyDocument(ctx context.Context, version int64, payload []byt
 func specChanged(a, b config.AppSpec) bool {
 	return a.Kind != b.Kind || a.Local != b.Local || a.RemotePort != b.RemotePort ||
 		a.SubDomain != b.SubDomain || a.MaxMbps != b.MaxMbps ||
+		a.P2PEnabled != b.P2PEnabled ||
 		a.Health.Enabled != b.Health.Enabled || joinDomains(a.Domains) != joinDomains(b.Domains)
 }
 
@@ -127,12 +146,12 @@ func joinDomains(ds []string) string {
 }
 
 func (c *Client) ackConfig(version int64, ok bool, errs []protocol.AppError) {
-	sess := c.sess.Load()
-	if sess == nil {
+	lp := c.link.Load()
+	if lp == nil {
 		return
 	}
 	ack := protocol.ConfigAck{Version: version, OK: ok, Errors: errs}
-	if err := sess.Send(protocol.TypeConfigAck, &ack); err != nil {
+	if err := (*lp).Send(protocol.TypeConfigAck, &ack); err != nil {
 		c.log.Debug("send config ack", "err", err)
 	}
 }
@@ -140,8 +159,8 @@ func (c *Client) ackConfig(version int64, ok bool, errs []protocol.AppError) {
 // reportStatusLocked sends the full per-app status. Called after applies
 // and on health changes; requires c.mu held.
 func (c *Client) reportStatusLocked() {
-	sess := c.sess.Load()
-	if sess == nil {
+	lp := c.link.Load()
+	if lp == nil {
 		return
 	}
 	rep := protocol.StatusReport{}
@@ -156,7 +175,7 @@ func (c *Client) reportStatusLocked() {
 	for id := range c.visitors {
 		rep.Apps = append(rep.Apps, protocol.AppStatus{ID: id, State: protocol.StateRunning, LocalOK: true})
 	}
-	if err := sess.Send(protocol.TypeStatusReport, &rep); err != nil {
+	if err := (*lp).Send(protocol.TypeStatusReport, &rep); err != nil {
 		c.log.Debug("send status report", "err", err)
 	}
 }
@@ -178,7 +197,7 @@ func (c *Client) teardownAll() {
 }
 
 // expectFrame reads frames until one of the wanted type arrives.
-func expectFrame(sess *transport.Session, want protocol.MsgType) (*protocol.Frame, error) {
+func expectFrame(sess transport.Link, want protocol.MsgType) (*protocol.Frame, error) {
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		f, err := sess.Recv()
