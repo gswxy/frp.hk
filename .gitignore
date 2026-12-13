@@ -1,0 +1,23 @@
+# Build artifacts
+/bin/
+/dist/
+/server/web/dist/
+/server/web/node_modules/
+*.exe
+*.test
+*.out
+
+# Local development
+/coverage
+*.cover
+/profile.cov
+/pprof.*
+
+# Editor
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,33 @@
+FRP.HK
+Copyright 2026 the FRP.HK authors
+
+This product includes software developed as part of the FRP.HK project,
+licensed under the Apache License, Version 2.0.
+
+FRP.HK is an independent open-source project. It is not an official
+distribution of, or affiliated with, the original FRP project
+(https://github.com/fatedier/frp).
+
+Third-party components
+----------------------
+
+This product distributes and depends on the following third-party
+libraries, each used under the terms of its own license:
+
+* smux (github.com/xtaci/smux) — Stream multiplexing for Go.
+  Licensed under the MIT License.
+
+* sqlite (modernc.org/sqlite) — Pure-Go SQLite driver, a machine
+  translation of the SQLite C library. SQLite is released to the
+  public domain by its authors; the modernc Go translation is
+  distributed under the BSD 3-Clause License.
+
+* Go standard library and golang.org/x modules
+  (crypto, sys, time, net) — Copyright the Go Authors.
+  Licensed under the BSD 3-Clause License.
+
+* BurntSushi/toml — TOML configuration parsing.
+  Licensed under the MIT License.
+
+Full license texts are available in the repository under licenses/
+and in each upstream project.
