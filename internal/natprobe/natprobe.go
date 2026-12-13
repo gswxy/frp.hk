@@ -143,22 +143,33 @@ func validDeviceID(id string) bool {
 
 // Probe performs the classification against a server reachable at the
 // given UDP addresses (addr1/addr2 are two ports on the server, coneAddr
-// is the third-port socket used for the full-cone test).
-func Probe(deviceID string, addr1, addr2, coneAddr *net.UDPAddr, timeout time.Duration) (*Result, error) {
+// is the third-port socket used for the full-cone test). When sock is
+// non-nil it is REUSED (uniquely identifies the socket whose mapping the
+// caller will punch with); otherwise a fresh socket is bound. The socket
+// must not be read concurrently during the probe.
+func ProbeOn(sock *net.UDPConn, deviceID string, addr1, addr2, coneAddr *net.UDPAddr, timeout time.Duration) (*Result, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
 	var families []string
-	if hasFamily("udp4") {
-		families = append(families, "udp4")
-	}
-	if hasFamily("udp6") && addr1.IP.To4() == nil {
-		families = append(families, "udp6")
+	if sock != nil {
+		if sock.LocalAddr().(*net.UDPAddr).IP.To4() != nil {
+			families = []string{"udp4"}
+		} else {
+			families = []string{"udp6"}
+		}
+	} else {
+		if hasFamily("udp4") {
+			families = append(families, "udp4")
+		}
+		if hasFamily("udp6") && addr1.IP.To4() == nil {
+			families = append(families, "udp6")
+		}
 	}
 	res := &Result{NATClass: "unknown"}
 	any := false
 	for _, fam := range families {
-		r, err := probeFamily(deviceID, fam, addr1, addr2, coneAddr, timeout)
+		r, err := probeFamily(sock, deviceID, fam, addr1, addr2, coneAddr, timeout)
 		if err != nil {
 			continue
 		}
@@ -196,19 +207,24 @@ type familyResult struct {
 	HasV6    bool
 }
 
-func probeFamily(deviceID, network string, addr1, addr2, coneAddr *net.UDPAddr, timeout time.Duration) (*familyResult, error) {
-	// Bind to the probe target when it is loopback (tests, same-host
-	// deployments) so the identity-mapping check compares equal hosts;
-	// otherwise bind wildcard — the normal NAT-probe case.
-	bind := &net.UDPAddr{}
-	if addr1.IP != nil && addr1.IP.IsLoopback() {
-		bind.IP = addr1.IP
+func probeFamily(shared *net.UDPConn, deviceID, network string, addr1, addr2, coneAddr *net.UDPAddr, timeout time.Duration) (*familyResult, error) {
+	// Reuse the caller's socket when provided so the reported mapping is
+	// exactly the one later punches travel on.
+	sock := shared
+	if sock == nil {
+		bind := &net.UDPAddr{}
+		// Loopback targets (tests, same-host deployments) bind the same
+		// host so the identity-mapping check compares equal addresses.
+		if addr1.IP != nil && addr1.IP.IsLoopback() {
+			bind.IP = addr1.IP
+		}
+		var err error
+		sock, err = net.ListenUDP(network, bind)
+		if err != nil {
+			return nil, err
+		}
+		defer sock.Close()
 	}
-	sock, err := net.ListenUDP(network, bind)
-	if err != nil {
-		return nil, err
-	}
-	defer sock.Close()
 	_ = sock.SetReadDeadline(time.Now().Add(timeout))
 
 	m1, err := binding(sock, addr1, deviceID)
@@ -312,6 +328,11 @@ func binding(sock *net.UDPConn, dst *net.UDPAddr, deviceID string) (string, erro
 			return net.JoinHostPort(ma.IP.String(), fmt.Sprint(ma.Port)), nil
 		}
 	}
+}
+
+// Probe is ProbeOn without a shared socket (fresh bind per call).
+func Probe(deviceID string, addr1, addr2, coneAddr *net.UDPAddr, timeout time.Duration) (*Result, error) {
+	return ProbeOn(nil, deviceID, addr1, addr2, coneAddr, timeout)
 }
 
 // LocalCandidates lists private and public unicast addresses of all

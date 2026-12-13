@@ -245,9 +245,12 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 	}
 
 	// Hand the socket to QUIC: stop discovery and punch reads, wait for
-	// the read loop to release the socket, then dial or listen.
+	// the read loop to release the socket, clear the loop's expired
+	// deadline and dial or listen. quic-go never sets read deadlines
+	// itself, so a stale one would break all of its receives.
 	close(stopRx)
 	<-rxStopped
+	_ = sock.SetReadDeadline(time.Time{})
 	cancel()
 
 	// Both roles present their device certificate and require one from

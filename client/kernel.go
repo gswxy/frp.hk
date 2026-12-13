@@ -19,6 +19,7 @@ type pathAgent struct {
 	c    *Client
 	mu   sync.Mutex
 	sock *net.UDPConn // the shared punch/probe socket
+	use  sync.Mutex   // serializes probes and punches on that socket
 
 	last    *natprobe.Result
 	stopped chan struct{}
@@ -72,14 +73,17 @@ func itoa(n int) string {
 	return string(b[i:])
 }
 
-// socket lazily creates the shared UDP socket.
+// socket lazily creates the shared UDP socket. IPv4 is bound explicitly:
+// a dual-stack wildcard socket would report v4-mapped endpoints as IPv6
+// and confuse both NAT classification and punch targets. (IPv6 probes
+// get their own socket when the server advertises a v6 address.)
 func (p *pathAgent) socket() (*net.UDPConn, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.sock != nil {
 		return p.sock, nil
 	}
-	sock, err := net.ListenUDP("udp", &net.UDPAddr{})
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{})
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +107,11 @@ func (p *pathAgent) run(ctx context.Context, sess transport.Link) {
 			p.c.log.Warn("probe socket unavailable", "err", err)
 			return
 		}
-		res, err := natprobe.Probe(p.c.st.DeviceID, a1, a2, cone, 6*time.Second)
+		// Probes and punches share one socket (and therefore one NAT
+		// mapping); whoever holds the mutex owns its reads.
+		p.use.Lock()
+		res, err := natprobe.ProbeOn(sock, p.c.st.DeviceID, a1, a2, cone, 6*time.Second)
+		p.use.Unlock()
 		if err != nil {
 			p.c.log.Warn("nat probe failed", "err", err)
 			return

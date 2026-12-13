@@ -128,6 +128,13 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 		return
 	}
 
+	// Candidate lists combine the OTHER device's server-observed public
+	// mapping(s) and its local interface addresses. The observed address
+	// is the piece that actually crosses NATs: interfaces behind NAT or
+	// on cloud EIPs never show the reachable address locally.
+	peerTargets := append(h.candidatesOf(peerReport), h.observedOf(req.PeerID)...)
+	selfTargets := append(h.candidatesOf(selfReport), h.observedOf(ds.deviceID)...)
+
 	// Initiator grant → the requester.
 	h.sendGrant(ds, &protocol.PeerGrant{
 		GrantID:        grantID,
@@ -137,7 +144,7 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 		Mode:           mode,
 		Reason:         reason,
 		PeerPubKey:     peerKey,
-		PeerCandidates: h.candidatesOf(peerReport),
+		PeerCandidates: peerTargets,
 		MyObserved:     h.observedOf(ds.deviceID),
 		RelayID:        relayID,
 		ExpiresAt:      expires.Unix(),
@@ -152,7 +159,7 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 		Mode:           mode,
 		Reason:         reason,
 		PeerPubKey:     selfKey,
-		PeerCandidates: h.candidatesOf(selfReport),
+		PeerCandidates: selfTargets,
 		MyObserved:     h.observedOf(req.PeerID),
 		RelayID:        relayID,
 		ExpiresAt:      expires.Unix(),

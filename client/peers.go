@@ -133,6 +133,13 @@ func (m *peerManager) reportStates(sess transport.Link) {
 	}
 }
 
+// Reset re-arms the manager for a fresh control session: links and
+// negotiations from the previous session are gone, so grants arriving on
+// the new session must be honored again.
+func (m *peerManager) Reset() {
+	m.stopped.Store(false)
+}
+
 // Shutdown tears all links down (control session lost).
 func (m *peerManager) Shutdown() {
 	m.stopped.Store(true)
@@ -242,6 +249,10 @@ func (m *peerManager) startDirect(ctx context.Context, g *protocol.PeerGrant) {
 		m.failWant(g, "socket: "+err.Error())
 		return
 	}
+	// The punch socket IS the probe socket: same mapping, so the peer
+	// aims at the port the server observed for us.
+	m.c.path.use.Lock()
+	defer m.c.path.use.Unlock()
 
 	targets := append([]string(nil), g.PeerCandidates...)
 	targets = append(targets, g.MyObserved...)
@@ -266,7 +277,8 @@ func (m *peerManager) startDirect(ctx context.Context, g *protocol.PeerGrant) {
 		return
 	}
 	// Success: the QUIC connection now owns the socket; make the path
-	// agent create a fresh one for future probes/punches.
+	// agent create a fresh one for future probes/punches. The single
+	// deferred use.Unlock still releases the probe mutex on return.
 	m.c.path.adoptSocket()
 	m.punchMu.Unlock()
 

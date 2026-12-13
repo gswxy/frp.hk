@@ -309,6 +309,7 @@ func (c *Client) serve(ctx context.Context, sess transport.Link) error {
 
 	// Hybrid kernel: path discovery + direct links while connected.
 	if c.cfg.P2P {
+		c.peers.Reset()
 		c.wg.Add(2)
 		go func() { defer c.wg.Done(); c.path.run(kctx, sess) }()
 		go func() { defer c.wg.Done(); c.peers.pingLoop(kctx) }()
