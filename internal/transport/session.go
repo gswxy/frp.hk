@@ -23,6 +23,9 @@ func MuxConfig() *smux.Config {
 	return cfg
 }
 
+// Stream aliases the multiplexer's stream type.
+type Stream = smux.Stream
+
 // Session wraps one multiplexed connection between a device and the server.
 //
 // Stream layout:

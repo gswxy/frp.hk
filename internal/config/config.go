@@ -4,6 +4,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -84,79 +85,103 @@ func (d *Document) Validate() error {
 	seenApps := map[string]bool{}
 	for i := range d.Apps {
 		a := &d.Apps[i]
-		if !idRe.MatchString(a.ID) {
-			return fmt.Errorf("app %d: invalid id", i)
+		if err := a.validate(i); err != nil {
+			return err
 		}
 		if seenApps[a.ID] {
 			return fmt.Errorf("app %d: duplicate id %q", i, a.ID)
 		}
 		seenApps[a.ID] = true
-		if strings.TrimSpace(a.Name) == "" {
-			return fmt.Errorf("app %s: name required", a.ID)
-		}
-		if len(a.Name) > 64 {
-			return fmt.Errorf("app %s: name too long", a.ID)
-		}
-		switch a.Kind {
-		case KindTCP, KindUDP, KindHTTP, KindTLS, KindSTCP:
-		default:
-			return fmt.Errorf("app %s: unknown kind %q", a.ID, a.Kind)
-		}
-		if err := validateLocal(a.Local); err != nil {
-			return fmt.Errorf("app %s: %w", a.ID, err)
-		}
-		if a.Kind == KindTCP || a.Kind == KindUDP || a.Kind == KindTLS {
-			if a.RemotePort < 0 || a.RemotePort > 65535 {
-				return fmt.Errorf("app %s: invalid remote port", a.ID)
-			}
-		}
-		if a.Kind == KindHTTP {
-			for _, dm := range a.Domains {
-				if !domainRe.MatchString(strings.ToLower(strings.TrimSuffix(dm, "."))) {
-					return fmt.Errorf("app %s: invalid domain %q", a.ID, dm)
-				}
-			}
-			if a.SubDomain != "" && !subdomainRe.MatchString(a.SubDomain) {
-				return fmt.Errorf("app %s: invalid subdomain %q", a.ID, a.SubDomain)
-			}
-			if a.SubDomain == "" && len(a.Domains) == 0 {
-				return fmt.Errorf("app %s: http needs subdomain or domains", a.ID)
-			}
-		}
-		if a.Kind == KindSTCP {
-			if len(a.Secret) < 16 {
-				return fmt.Errorf("app %s: stcp secret must be at least 16 characters", a.ID)
-			}
-			if len(a.Secret) > 256 {
-				return fmt.Errorf("app %s: stcp secret too long", a.ID)
-			}
-		}
-		if a.MaxMbps < 0 || a.MaxMbps > 1000000 {
-			return fmt.Errorf("app %s: invalid bandwidth limit", a.ID)
-		}
-		if a.Health.Enabled && a.Health.IntervalSec < 0 {
-			return fmt.Errorf("app %s: invalid health interval", a.ID)
-		}
 	}
 	seenVisitors := map[string]bool{}
 	for i := range d.Visitors {
 		v := &d.Visitors[i]
-		if !idRe.MatchString(v.ID) {
-			return fmt.Errorf("visitor %d: invalid id", i)
+		if err := v.validate(); err != nil {
+			return err
 		}
 		if seenVisitors[v.ID] {
 			return fmt.Errorf("visitor %d: duplicate id %q", i, v.ID)
 		}
 		seenVisitors[v.ID] = true
-		if v.LocalPort < 1 || v.LocalPort > 65535 {
-			return fmt.Errorf("visitor %s: invalid local port", v.ID)
+	}
+	return nil
+}
+
+// Validate checks a single application spec.
+func (a *AppSpec) Validate() error { return a.validate(-1) }
+
+func (a *AppSpec) validate(index int) error {
+	label := fmt.Sprintf("app %d", index)
+	if index < 0 {
+		label = "app"
+	}
+	if !idRe.MatchString(a.ID) && a.ID != "" {
+		return fmt.Errorf("%s: invalid id", label)
+	}
+	if index >= 0 && a.ID == "" {
+		return fmt.Errorf("%s: invalid id", label)
+	}
+	if strings.TrimSpace(a.Name) == "" {
+		return fmt.Errorf("%s: name required", label)
+	}
+	if len(a.Name) > 64 {
+		return fmt.Errorf("%s: name too long", label)
+	}
+	switch a.Kind {
+	case KindTCP, KindUDP, KindHTTP, KindTLS, KindSTCP:
+	default:
+		return fmt.Errorf("%s: unknown kind %q", label, a.Kind)
+	}
+	if err := validateLocal(a.Local); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	if a.Kind == KindTCP || a.Kind == KindUDP || a.Kind == KindTLS {
+		if a.RemotePort < 0 || a.RemotePort > 65535 {
+			return fmt.Errorf("%s: invalid remote port", label)
 		}
-		if !idRe.MatchString(v.TargetDeviceID) || !idRe.MatchString(v.TargetAppID) {
-			return fmt.Errorf("visitor %s: invalid target", v.ID)
+	}
+	if a.Kind == KindHTTP {
+		for _, dm := range a.Domains {
+			if !domainRe.MatchString(strings.ToLower(strings.TrimSuffix(dm, "."))) {
+				return fmt.Errorf("%s: invalid domain %q", label, dm)
+			}
 		}
-		if len(v.Secret) < 16 {
-			return fmt.Errorf("visitor %s: secret too short", v.ID)
+		if a.SubDomain != "" && !subdomainRe.MatchString(a.SubDomain) {
+			return fmt.Errorf("%s: invalid subdomain %q", label, a.SubDomain)
 		}
+		if a.SubDomain == "" && len(a.Domains) == 0 {
+			return fmt.Errorf("%s: http needs subdomain or domains", label)
+		}
+	}
+	if a.Kind == KindSTCP {
+		if len(a.Secret) < 16 {
+			return fmt.Errorf("%s: stcp secret must be at least 16 characters", label)
+		}
+		if len(a.Secret) > 256 {
+			return fmt.Errorf("%s: stcp secret too long", label)
+		}
+	}
+	if a.MaxMbps < 0 || a.MaxMbps > 1000000 {
+		return fmt.Errorf("%s: invalid bandwidth limit", label)
+	}
+	if a.Health.Enabled && a.Health.IntervalSec < 0 {
+		return fmt.Errorf("%s: invalid health interval", label)
+	}
+	return nil
+}
+
+func (v *VisitorSpec) validate() error {
+	if !idRe.MatchString(v.ID) {
+		return fmt.Errorf("visitor: invalid id")
+	}
+	if v.LocalPort < 1 || v.LocalPort > 65535 {
+		return fmt.Errorf("visitor %s: invalid local port", v.ID)
+	}
+	if !idRe.MatchString(v.TargetDeviceID) || !idRe.MatchString(v.TargetAppID) {
+		return fmt.Errorf("visitor %s: invalid target", v.ID)
+	}
+	if len(v.Secret) < 16 {
+		return fmt.Errorf("visitor %s: secret too short", v.ID)
 	}
 	return nil
 }
@@ -184,4 +209,22 @@ func validateLocal(local string) error {
 		return fmt.Errorf("invalid local port %q", port)
 	}
 	return nil
+}
+
+// MarshalDocument serializes a validated document to JSON.
+func MarshalDocument(d *Document) ([]byte, error) {
+	if err := d.Validate(); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	return json.Marshal(d)
+}
+
+// UnmarshalDocument parses a document without validating; callers decide
+// whether to validate.
+func UnmarshalDocument(data []byte) (*Document, error) {
+	var d Document
+	if err := json.Unmarshal(data, &d); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	return &d, nil
 }
