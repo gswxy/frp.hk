@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          check-latest: true
+      - name: Verify formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"; echo "$unformatted"; exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      - name: Vet (file-store backend)
+        run: go vet -tags frphk_nosqlite ./...
+      - name: Unit and end-to-end tests
+        run: go test ./... -count=1 -timeout 10m
+      - name: Race detector
+        run: go test -race ./internal/... ./test/e2e/ -count=1 -timeout 15m
+
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Targets where the pure-Go SQLite driver builds.
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: 386 }
+          - { goos: linux, goarch: arm, goarm: 7 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: linux, goarch: riscv64 }
+          - { goos: linux, goarch: loong64 }
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: 386 }
+          - { goos: windows, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: freebsd, goarch: amd64 }
+          - { goos: openbsd, goarch: arm64 }
+          # Targets without a SQLite port: file-store backend.
+          - { goos: linux, goarch: mips, tags: frphk_nosqlite }
+          - { goos: linux, goarch: mipsle, tags: frphk_nosqlite }
+          - { goos: linux, goarch: mips64, tags: frphk_nosqlite }
+          - { goos: linux, goarch: mips64le, tags: frphk_nosqlite }
+          - { goos: freebsd, goarch: 386, tags: frphk_nosqlite }
+          - { goos: freebsd, goarch: arm64, tags: frphk_nosqlite }
+          - { goos: openbsd, goarch: amd64, tags: frphk_nosqlite }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          check-latest: true
+      - name: Build binaries
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+        run: |
+          tags="${{ matrix.tags }}"
+          mkdir -p out
+          go build -trimpath -tags "$tags" -o out/frphk-server ./cmd/frphk-server
+          go build -trimpath -tags "$tags" -o out/frphk-client ./cmd/frphk-client
+      # Cross-compilation proves the build works; it is not functional
+      # verification. See docs/platforms.md for the verified support
+      # matrix and its honest status labels.
+
+  console:
+    name: Web console build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build console
+        working-directory: server/web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Check dist output exists
+        run: test -f server/web/dist/index.html

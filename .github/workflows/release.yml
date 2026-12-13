@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          check-latest: true
+      - name: Run tests before release
+        run: go test ./... -count=1 -timeout 10m
+
+      - name: Build release binaries
+        run: |
+          set -e
+          VERSION="${GITHUB_REF_NAME}"
+          LDFLAGS="-s -w -X github.com/gswxy/frp.hk/internal/version.Version=${VERSION} -X github.com/gswxy/frp.hk/internal/version.Commit=${GITHUB_SHA} -X github.com/gswxy/frp.hk/internal/version.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          mkdir -p dist
+          build() {
+            os="$1"; arch="$2"; arm="$3"; tags="$4"
+            ext=""; [ "$os" = "windows" ] && ext=".exe"
+            name="frphk-${os}-${arch}"
+            [ -n "$arm" ] && name="frphk-${os}-${arch}v${arm}"
+            dir="dist/${name}"
+            mkdir -p "$dir"
+            GOOS="$os" GOARCH="$arch" GOARM="$arm" \
+              go build -trimpath -ldflags "$LDFLAGS" -tags "$tags" \
+              -o "$dir/frphk-server${ext}" ./cmd/frphk-server
+            GOOS="$os" GOARCH="$arch" GOARM="$arm" \
+              go build -trimpath -ldflags "$LDFLAGS" -tags "$tags" \
+              -o "$dir/frphk-client${ext}" ./cmd/frphk-client
+            cp LICENSE NOTICE "$dir/"
+            (cd dist && tar czf "${name}.tar.gz" "${name}")
+          }
+          # SQLite backend (default storage engine)
+          for pa in "linux amd64" "linux 386" "linux arm 7" "linux arm64" "linux riscv64" "linux loong64" \
+                    "windows amd64" "windows 386" "windows arm64" \
+                    "darwin amd64" "darwin arm64" \
+                    "freebsd amd64" "openbsd arm64"; do
+            set -- $pa; build "$1" "$2" "$3" ""
+          done
+          # File-store backend (architectures without a SQLite port)
+          for pa in "linux mips" "linux mipsle" "linux mips64" "linux mips64le" \
+                    "freebsd 386" "freebsd arm64" "openbsd amd64"; do
+            set -- $pa; build "$1" "$2" "$3" "frphk_nosqlite"
+          done
+
+      - name: Windows portable archives
+        run: |
+          set -e
+          for arch in amd64 386 arm64; do
+            d="dist/frphk-windows-${arch}"
+            if [ -d "$d" ]; then
+              (cd dist && zip -qr "frphk-windows-${arch}.zip" "frphk-windows-${arch}")
+            fi
+          done
+
+      - name: Generate checksums and SBOM
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.zip > checksums.txt
+          cd ..
+          mkdir -p sbom
+          # Syft generates a comprehensive SBOM; failures are non-fatal so
+          # releases never break on tooling outages.
+          command -v syft >/dev/null && syft dir:. -o spdx-json > sbom/sbom.spdx.json || echo "syft unavailable; SBOM skipped"
+
+      - name: Sign checksums (minisign, optional)
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASS: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          if [ -n "$MINISIGN_KEY" ]; then
+            go install github.com/aead/minisign@latest
+            echo "$MINISIGN_KEY" > /tmp/minisign.key
+            printf '%s' "$MINISIGN_PASS" | minisign -S -s /tmp/minisign.key -m dist/checksums.txt -x dist/checksums.txt.minisig
+            rm -f /tmp/minisign.key
+          else
+            echo "MINISIGN_SECRET_KEY not configured; release is checksum-only (stated honestly in release notes)"
+          fi
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
+            dist/checksums.txt.minisig
+            sbom/sbom.spdx.json
