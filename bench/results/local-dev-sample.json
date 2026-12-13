@@ -1,0 +1,13 @@
+{
+  "idle_rss_kb": {
+    "combined_process": 84852
+  },
+  "tcp_loopback_mbps": 6385.977731338785,
+  "concurrency": 1,
+  "loaded_rss_kb": {
+    "combined_process": 88728
+  },
+  "measurement_seconds": 0.336281105,
+  "heap_alloc_mb": 1.692096,
+  "note": "loopback only; single host; server+client share one process; RSS is the combined process"
+}
