@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="no-referrer" />
+    <title>FRP.HK</title>
+    <!--
+      Runs synchronously before first paint so the stored theme (light/dark)
+      is applied without a flash. Kept as an external file because the console
+      is served with a CSP of script-src 'self' (no inline scripts).
+    -->
+    <script src="/theme-boot.js"></script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
