@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -500,7 +502,8 @@ func (r *SessionRegistry) CloseAll(reason string) {
 // StartVhostServers starts the HTTP/HTTPS front doors if configured.
 func (pm *PublicManager) StartVhostServers() error {
 	if pm.srv.cfg.Server.VhostHTTPBind != "" {
-		h := pm.httpHandler(false)
+		// ACME HTTP-01 challenges pass through; everything else routes.
+		h := pm.srv.vhostHTTPHandler(pm.httpHandler(false))
 		pm.httpSrv = &http.Server{
 			Addr:              pm.srv.cfg.Server.VhostHTTPBind,
 			Handler:           h,
@@ -518,8 +521,9 @@ func (pm *PublicManager) StartVhostServers() error {
 		pm.log.Info("http vhost listening", "addr", pm.srv.cfg.Server.VhostHTTPBind)
 	}
 	if pm.srv.cfg.Server.VhostHTTPSBind != "" {
-		tlsCfg := pm.srv.servingTLSConfig()
-		tlsCfg.NextProtos = append(tlsCfg.NextProtos, "h2")
+		// Public certificates (operator files or ACME), never the device
+		// identity certificate except as an explicit fallback.
+		tlsCfg := pm.srv.vhostTLSConfig()
 		pm.httpsSrv = &http.Server{
 			Addr:              pm.srv.cfg.Server.VhostHTTPSBind,
 			Handler:           pm.httpHandler(true),
@@ -542,7 +546,7 @@ func (pm *PublicManager) StartVhostServers() error {
 
 // httpHandler builds the Host-routed reverse proxy handler.
 func (pm *PublicManager) httpHandler(https bool) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return pm.srv.webaccel.serveSDK(pm.srv.HandleBrowserAPI(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower(r.Host)
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
@@ -550,6 +554,17 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 		route := pm.lookupHTTPRoute(host)
 		if route == nil {
 			pm.serveNotFoundPage(w, https)
+			return
+		}
+		// Smart-direct endpoints and assets apply only to apps that
+		// enabled acceleration; everything else proxies untouched.
+		if strings.HasPrefix(r.URL.Path, "/.frphk/") {
+			if route.app.P2PEnabled && !route.app.P2PHideOrigin {
+				r = r.WithContext(context.WithValue(r.Context(), ctxKeyApp{}, route.app))
+				pm.srv.HandleBrowserAPI(nil)(w, r)
+				return
+			}
+			http.NotFound(w, r)
 			return
 		}
 		route.stat.ConnOpened()
@@ -560,6 +575,7 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 			pm.serveErrorPage(w, http.StatusServiceUnavailable)
 			return
 		}
+		inject := route.app.P2PEnabled && !route.app.P2PHideOrigin && r.Method == http.MethodGet
 		target := &url.URL{Scheme: "http", Host: "frphk-device.internal"}
 		rp := &httputil.ReverseProxy{
 			Rewrite: func(pr *httputil.ProxyRequest) {
@@ -593,13 +609,42 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 				DisableKeepAlives: true, // each request mux stream is single-use
 			},
 			FlushInterval: 100 * time.Millisecond, // stream responses (SSE etc.)
+			ModifyResponse: func(resp *http.Response) error {
+				if !inject || resp.StatusCode != http.StatusOK {
+					return nil
+				}
+				ct := resp.Header.Get("Content-Type")
+				if !strings.HasPrefix(ct, "text/html") {
+					return nil
+				}
+				if resp.Header.Get("Content-Encoding") != "" {
+					return nil // compressed upstream: never re-write encoded bodies
+				}
+				body, err := io.ReadAll(io.LimitReader(resp.Body, (5<<20)+1))
+				_ = resp.Body.Close()
+				if err != nil || len(body) > 5<<20 {
+					// Too large or unreadable: pass through a closed body
+					// is not acceptable; serve an empty but valid stream.
+					resp.Body = io.NopCloser(bytes.NewReader(body))
+					return nil
+				}
+				out := injectScript(body)
+				if out == nil {
+					resp.Body = io.NopCloser(bytes.NewReader(body))
+					return nil
+				}
+				resp.Body = io.NopCloser(bytes.NewReader(out))
+				resp.Header.Set("Content-Length", fmt.Sprint(len(out)))
+				resp.Header.Del("Transfer-Encoding")
+				return nil
+			},
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				pm.log.Warn("http app request failed", "app", route.app.ID, "host", r.Host, "err", err)
 				pm.serveErrorPage(w, http.StatusBadGateway)
 			},
 		}
 		rp.ServeHTTP(w, r)
-	})
+	})))
 }
 
 // lookupHTTPRoute finds an HTTP app by exact domain or subdomain wildcard.

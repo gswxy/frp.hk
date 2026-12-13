@@ -29,6 +29,16 @@ import (
 
 const coneTestMarker = "FRPHKCONE1" // payload of the unsolicited third-port echo
 
+// NAT classification labels (mirrored in the protocol package's
+// PathReport; both sides treat them as opaque strings).
+const (
+	NATPublic         = "public"
+	NATFullCone       = "full_cone"
+	NATPortRestricted = "port_restricted"
+	NATSymmetric      = "symmetric"
+	NATUnknown        = "unknown"
+)
+
 // Result is one probe outcome.
 type Result struct {
 	PublicV4  string   // mapped ip:port of the probe socket (IPv4 path)
@@ -180,13 +190,21 @@ func Probe(deviceID string, addr1, addr2, coneAddr *net.UDPAddr, timeout time.Du
 
 type familyResult struct {
 	Public   string
+	M2       string
 	NATClass string
 	HasV4    bool
 	HasV6    bool
 }
 
 func probeFamily(deviceID, network string, addr1, addr2, coneAddr *net.UDPAddr, timeout time.Duration) (*familyResult, error) {
-	sock, err := net.ListenUDP(network, &net.UDPAddr{})
+	// Bind to the probe target when it is loopback (tests, same-host
+	// deployments) so the identity-mapping check compares equal hosts;
+	// otherwise bind wildcard — the normal NAT-probe case.
+	bind := &net.UDPAddr{}
+	if addr1.IP != nil && addr1.IP.IsLoopback() {
+		bind.IP = addr1.IP
+	}
+	sock, err := net.ListenUDP(network, bind)
 	if err != nil {
 		return nil, err
 	}
@@ -205,42 +223,54 @@ func probeFamily(deviceID, network string, addr1, addr2, coneAddr *net.UDPAddr, 
 	}
 
 	// Second destination on the same socket: differing mapping ⇒ symmetric.
-	if m2, err := binding(sock, addr2, deviceID); err == nil && m2 != m1 {
-		if port1, port2 := portOf(m1), portOf(m2); port1 != "" && port1 != port2 {
-			out.NATClass = "symmetric"
-			return out, nil
-		}
+	m2, err2 := binding(sock, addr2, deviceID)
+	if err2 == nil {
+		out.M2 = m2
 	}
 
 	// Full-cone test: a "cone:"-tagged probe makes the server send one
 	// unsolicited echo from its third port.
 	_, _ = binding(sock, addr1, "cone:"+deviceID)
 
-	// Full-cone test: wait briefly for the unsolicited third-port echo.
+	// Wait briefly for the unsolicited third-port echo.
 	deadline := time.Now().Add(1200 * time.Millisecond)
 	_ = sock.SetReadDeadline(deadline)
 	buf := make([]byte, 1500)
+	coneSeen := false
 	for {
 		n, from, err := sock.ReadFromUDP(buf)
 		if err != nil {
 			break // timeout: not full cone
 		}
 		if from != nil && from.IP.Equal(coneAddr.IP) && IsConeEcho(buf[:n]) {
-			out.NATClass = "full_cone"
-			return out, nil
+			coneSeen = true
+			break
 		}
 		if stun.IsMessage(buf[:n]) {
 			continue // late binding responses from step one/two
 		}
 	}
-
-	// Public check: mapped address equals a local address of this socket.
-	if local := sock.LocalAddr().String(); hostOf(local) == hostOf(m1) {
-		out.NATClass = "public"
-		return out, nil
-	}
-	out.NATClass = "port_restricted"
+	out.NATClass = classify(m1, out.M2, sock.LocalAddr().String(), coneSeen)
 	return out, nil
+}
+
+// classify derives the NAT class from the probe evidence. Split out as a
+// pure function so behavior is unit-testable without faking NATs.
+//
+//   - m1/m2: mapped addresses from two destinations on the same socket
+//   - local: the probe socket's own address
+//   - coneEcho: whether an unsolicited packet from a third port arrived
+func classify(m1, m2, local string, coneEcho bool) string {
+	if m1 != "" && hostOf(m1) == hostOf(local) {
+		return NATPublic
+	}
+	if m2 != "" && portOf(m1) != portOf(m2) {
+		return NATSymmetric
+	}
+	if coneEcho {
+		return NATFullCone
+	}
+	return NATPortRestricted
 }
 
 // binding sends one STUN binding request and returns the mapped address.

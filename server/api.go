@@ -119,6 +119,8 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("POST /api/settings", s.authed(s.handleSettings))
 	mux.HandleFunc("GET /api/backup", s.authed(s.handleBackup))
+
+	s.registerKernelAPI(mux)
 }
 
 // ---- auth middleware ----------------------------------------------------
@@ -395,8 +397,11 @@ type AppView struct {
 	SubDomain  string      `json:"subdomain"`
 	Domains    []string    `json:"domains"`
 	Enabled    bool        `json:"enabled"`
+	P2PEnabled bool        `json:"p2p_enabled"`
+	P2PHideOrigin bool     `json:"p2p_hide_origin"`
 	Access     AccessView  `json:"access"`
 	Status     AppStatView `json:"status"`
+	WebStat    *protocol.WebStat `json:"web_stat,omitempty"`
 	CreatedAt  int64       `json:"created_at"`
 }
 
@@ -480,7 +485,11 @@ func (s *Server) appView(a *store.App) AppView {
 		ID: a.ID, DeviceID: a.DeviceID, Name: a.Name, Kind: a.Kind,
 		LocalAddr: a.LocalAddr, RemotePort: a.RemotePort, SubDomain: a.SubDomain,
 		Domains: a.Domains, Enabled: a.Enabled, CreatedAt: a.CreatedAt,
+		P2PEnabled: a.P2PEnabled, P2PHideOrigin: a.P2PHideOrigin,
 		Status: s.stat.Snapshot(a.ID),
+	}
+	if a.P2PEnabled {
+		av.WebStat = s.webaccel.StatsFor(a.ID)
 	}
 	switch a.Kind {
 	case config.KindTCP, config.KindUDP, config.KindTLS:
@@ -620,6 +629,8 @@ func (s *Server) handleAppCreate(w http.ResponseWriter, r *http.Request) {
 		Secret     string   `json:"secret"`
 		MaxMbps    int      `json:"max_mbps"`
 		Health     bool     `json:"health"`
+		P2PEnabled bool     `json:"p2p_enabled"`
+		HideOrigin bool     `json:"p2p_hide_origin"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		apiError(w, http.StatusBadRequest, "request.invalid", "")
@@ -665,6 +676,12 @@ func (s *Server) handleAppCreate(w http.ResponseWriter, r *http.Request) {
 		Kind: kind, LocalAddr: req.LocalAddr, RemotePort: req.RemotePort,
 		SubDomain: spec.SubDomain, Domains: spec.Domains, MaxMbps: req.MaxMbps,
 		HealthEnabled: req.Health, HealthInterval: 30, Enabled: true,
+	}
+	if kind == config.KindHTTP {
+		// Smart direct: hide-origin wins over acceleration to honor the
+		// stronger privacy requirement.
+		app.P2PEnabled = req.P2PEnabled && !req.HideOrigin
+		app.P2PHideOrigin = req.HideOrigin
 	}
 	if kind == config.KindTCP || kind == config.KindUDP || kind == config.KindTLS {
 		port, err := s.pub.AllocatePort(kind, req.RemotePort)
@@ -717,6 +734,8 @@ func (s *Server) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 		Domains    []string `json:"domains"`
 		MaxMbps    *int     `json:"max_mbps"`
 		Health     *bool    `json:"health"`
+		P2PEnabled *bool    `json:"p2p_enabled"`
+		HideOrigin *bool    `json:"p2p_hide_origin"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		apiError(w, http.StatusBadRequest, "request.invalid", "")
@@ -753,6 +772,17 @@ func (s *Server) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Health != nil {
 		app.HealthEnabled = *req.Health
+	}
+	if app.Kind == config.KindHTTP {
+		if req.P2PEnabled != nil {
+			app.P2PEnabled = *req.P2PEnabled && !(req.HideOrigin != nil && *req.HideOrigin) && !app.P2PHideOrigin
+		}
+		if req.HideOrigin != nil {
+			app.P2PHideOrigin = *req.HideOrigin
+			if app.P2PHideOrigin {
+				app.P2PEnabled = false
+			}
+		}
 	}
 	if err := s.st.UpdateApp(app); err != nil {
 		apiError(w, http.StatusInternalServerError, protocol.CodeInternal, "")

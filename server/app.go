@@ -39,6 +39,7 @@ type Server struct {
 	webaccel *WebAccel
 	meshMgr  *MeshManager
 	udp      *UDPPlane
+	acme     *acmeManager
 
 	certHolder  atomic.Pointer[tls.Certificate]
 	fingerprint string
@@ -88,6 +89,7 @@ func New(cfg *Config, log *slog.Logger) (*Server, error) {
 	s.meshMgr = newMeshManager(s)
 	s.webaccel = NewWebAccel(s)
 	s.udp = NewUDPPlane(s)
+	s.acme = &acmeManager{srv: s, log: log}
 	logRelayEnd = func(what string, firstErr, secondErr error) {
 		log.Info("relay ended", "what", what,
 			"visitor_to_app", fmt.Sprintf("%v", firstErr),

@@ -73,8 +73,8 @@ func parsePacket(data []byte) (pktType byte, grant, sender string, ok bool) {
 	}
 	grant = string(data[11 : 11+gl])
 	sl := int(data[11+gl])
-	rest := data[12+gl:]
-	if len(rest) < 1+sl+16+64 {
+	rest := data[12+gl:] // sender bytes followed by nonce and signature
+	if len(rest) < sl+16+64 {
 		return 0, "", "", false
 	}
 	sender = string(rest[:sl])
@@ -135,11 +135,12 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	type sig struct {
-		addr *net.UDPAddr
-		err  error
-	}
-	done := make(chan sig, 1)
+	// The socket passes through three phases: discovery writes, punch
+	// receives, then QUIC owns it exclusively. The stop channel hands
+	// reads over without the receive loop stealing QUIC handshake
+	// packets.
+	stopRx := make(chan struct{})
+	rxStopped := make(chan struct{})
 
 	var writeMu sync.Mutex
 	send := func(t byte) {
@@ -166,6 +167,8 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 			select {
 			case <-ctx.Done():
 				return
+			case <-stopRx:
+				return
 			case <-t.C:
 				send(pktPunch)
 				interval = interval * 3 / 2
@@ -177,16 +180,20 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 		}
 	}()
 
-	// Receive loop: stop at the first valid packet from the peer.
-	peerAddrCh := make(chan *net.UDPAddr, 1)
+	// Receive loop: hands the peer address (and phase ownership) back.
+	peerCh := make(chan *net.UDPAddr, 1) // first valid PUNCH (responder)
+	pongCh := make(chan *net.UDPAddr, 1) // PONG seen (initiator)
 	go func() {
+		defer close(rxStopped)
 		buf := make([]byte, 2048)
 		for {
-			_ = sock.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			_ = sock.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 			n, from, err := sock.ReadFromUDP(buf)
 			if err != nil {
 				select {
 				case <-ctx.Done():
+					return
+				case <-stopRx:
 					return
 				default:
 					if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -199,70 +206,77 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 			if err != nil || grant != p.GrantID || sender != p.PeerID {
 				continue
 			}
-			// Valid peer packet: reply immediately from the same path so the
-			// peer's NAT opens toward us too.
+			// Valid peer packet: reply immediately from the same path so
+			// the peer's NAT opens toward us too.
 			if pktType == pktPunch {
 				writeMu.Lock()
 				nonce := packetNonce(buf[:n])
 				ack := buildPacket(pktPong, selfID, p.GrantID, nonce, priv)
 				_, _ = sock.WriteToUDP(ack, from)
 				writeMu.Unlock()
-			}
-			select {
-			case peerAddrCh <- from:
-			default:
+				select {
+				case peerCh <- from:
+				default:
+				}
 			}
 			if pktType == pktPong {
-				// Both directions confirmed for the initiator; a PONG means
-				// the responder already sees us.
-				done <- sig{addr: from}
+				select {
+				case pongCh <- from:
+				default:
+				}
 				return
 			}
 		}
 	}()
 
 	var peer *net.UDPAddr
-	select {
-	case s := <-done:
-		if s.err != nil {
-			return nil, s.err
+	if p.Initiator {
+		select {
+		case peer = <-pongCh:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("punch: no reply from %s within %s", p.PeerID, timeout)
 		}
-		peer = s.addr
-	case peer = <-peerAddrCh:
-		// First PUNCH seen (responder path); wait for it to keep flowing
-		// while we start accepting.
-	case <-ctx.Done():
-		return nil, fmt.Errorf("punch: no reply from %s within %s", p.PeerID, timeout)
+	} else {
+		select {
+		case peer = <-peerCh:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("punch: no packets from %s within %s", p.PeerID, timeout)
+		}
 	}
 
+	// Hand the socket to QUIC: stop discovery and punch reads, wait for
+	// the read loop to release the socket, then dial or listen.
+	close(stopRx)
+	<-rxStopped
+	cancel()
+
+	// Both roles present their device certificate and require one from
+	// the peer: the dialer additionally pins the exact peer device key.
 	tlsCfg, err := selfTLS(priv)
 	if err != nil {
 		return nil, err
 	}
-	peerCfg := &tls.Config{
-		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{ALPN},
-		InsecureSkipVerify: true, //nolint:gosec // peer device key pinned below
-		VerifyPeerCertificate: verifyPeerKey(p.PeerKey),
-	}
+	peerCfg := tlsCfg.Clone()
+	peerCfg.InsecureSkipVerify = true //nolint:gosec // peer device key pinned below
+	peerCfg.VerifyPeerCertificate = verifyPeerKey(p.PeerKey)
 
 	start := time.Now()
 	if p.Initiator {
-		// Stop discovery writes; QUIC owns the socket now.
-		cancel()
 		qcfg := &quic.Config{
 			MaxIdleTimeout:  25 * time.Second,
 			KeepAlivePeriod: 8 * time.Second,
 			EnableDatagrams: true,
 		}
-		conn, err := quic.Dial(ctx, sock, peer, peerCfg, qcfg)
+		conn, err := quic.Dial(context.Background(), sock, peer, peerCfg, qcfg)
 		if err != nil {
 			return nil, fmt.Errorf("punch: quic dial: %w", err)
 		}
 		return &Result{Conn: conn, RemoteUDP: peer, Elapsed: time.Since(start)}, nil
 	}
 
-	// Responder: run a QUIC listener bound to the punched socket.
+	// Responder: run a QUIC listener bound to the punched socket. The
+	// accept window slightly exceeds the overall punch timeout so a slow
+	// initiator still gets in.
 	listener, err := quic.Listen(sock, tlsCfg, &quic.Config{
 		MaxIdleTimeout:  25 * time.Second,
 		KeepAlivePeriod: 8 * time.Second,
@@ -271,17 +285,13 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 	if err != nil {
 		return nil, fmt.Errorf("punch: quic listen: %w", err)
 	}
-	go func() {
-		<-ctx.Done()
-		_ = listener.Close()
-	}()
-	conn, err := listener.Accept(ctx)
+	acceptCtx, acceptCancel := context.WithTimeout(context.Background(), timeout+4*time.Second)
+	defer acceptCancel()
+	conn, err := listener.Accept(acceptCtx)
 	if err != nil {
 		_ = listener.Close()
 		return nil, fmt.Errorf("punch: quic accept: %w", err)
 	}
-	// Ownership of the socket transfers to the QUIC listener; discovery
-	// goroutines exit via ctx.
 	return &Result{Conn: conn, RemoteUDP: peer, Elapsed: time.Since(start)}, nil
 }
 

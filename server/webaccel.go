@@ -31,6 +31,9 @@ type WebAccel struct {
 
 	mu       sync.Mutex
 	sessions map[string]*webSession
+
+	limiter     *sessionLimiter
+	limiterOnce sync.Once
 }
 
 // webSession is one browser direct-connection negotiation.

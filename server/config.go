@@ -50,6 +50,13 @@ type ServerConfig struct {
 	// ACMEEmail enables automatic HTTPS via Let's Encrypt for the
 	// configured domains when set; empty disables ACME.
 	ACMEEmail string `toml:"acme_email"`
+	// ACMECADirectory overrides the ACME directory endpoint (empty =
+	// Let's Encrypt production).
+	ACMECADirectory string `toml:"acme_directory,omitempty"`
+	// VhostTLSCert/VhostTLSKey pin a static certificate for the public
+	// HTTPS front door (wildcards, custom CAs). Overrides ACME.
+	VhostTLSCert string `toml:"vhost_tls_cert,omitempty"`
+	VhostTLSKey  string `toml:"vhost_tls_key,omitempty"`
 }
 
 // ConePort derives the full-cone test echo port from PunchPort.
