@@ -38,6 +38,16 @@ export interface AppStatus {
   last_error?: string
 }
 
+export interface WebStat {
+  app_id: string
+  sessions: number
+  failed: number
+  active: number
+  bytes_direct: number
+  rtt_ms?: number
+  last_fallback?: string
+}
+
 export interface AppView {
   id: string
   device_id: string
@@ -48,8 +58,11 @@ export interface AppView {
   subdomain: string
   domains: string[]
   enabled: boolean
+  p2p_enabled?: boolean
+  p2p_hide_origin?: boolean
   access: AppAccess
   status: AppStatus
+  web_stat?: WebStat
   created_at: number
 }
 
@@ -98,4 +111,57 @@ export interface ServerInfo {
 export interface EnrollTokenView {
   token: string
   expires_at: number
+}
+
+// ---- hybrid kernel: mesh + direct paths ---------------------------------
+
+export interface MeshMemberView {
+  device_id: string
+  device_name: string
+  virtual_ip: string
+  online: boolean
+  routes: string[] | null
+}
+
+export interface MeshACLRule {
+  source_peer?: string
+  dest_cidr?: string
+  proto?: string
+  port?: number
+  action: 'allow' | 'deny'
+}
+
+export interface MeshView {
+  enabled: boolean
+  network_id: string
+  cidr: string
+  mtu: number
+  relay_only: boolean
+  members: MeshMemberView[] | null
+  acls: MeshACLRule[] | null
+}
+
+export interface PathInfo {
+  nat_class: string
+  has_v6: boolean
+  public_v4?: string
+  public_v6?: string
+}
+
+export interface PeerState {
+  peer_id: string
+  purpose: string
+  path: string
+  rtt_ms?: number
+  bytes_in?: number
+  bytes_out?: number
+  state: string
+  reason?: string
+}
+
+export interface DirectStats {
+  paths: Record<string, PathInfo>
+  peers: Record<string, PeerState[]>
+  web: Record<string, WebStat>
+  relay: { grants: number; active_relay_half_bridges: number }
 }

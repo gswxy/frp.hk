@@ -81,6 +81,7 @@ const domains = ref('')
 const remotePort = ref('')
 const maxMbps = ref('')
 const health = ref(false)
+const smartDirect = ref(false)
 const submitting = ref(false)
 const formError = ref('')
 
@@ -103,6 +104,7 @@ watch(open, (isOpen) => {
   remotePort.value = ''
   maxMbps.value = ''
   health.value = false
+  smartDirect.value = false
   submitting.value = false
   formError.value = ''
   created.value = null
@@ -121,6 +123,7 @@ watch(open, (isOpen) => {
     remotePort.value = a.remote_port ? String(a.remote_port) : ''
     maxMbps.value = ''
     health.value = false
+    smartDirect.value = a.p2p_enabled ?? false
     void refreshOverview().then(() => {
       const fresh = store.apps.find((x) => x.id === a.id)
       if (fresh) {
@@ -236,6 +239,7 @@ async function submitCreate(): Promise<void> {
   const mb = parsePort(maxMbps.value)
   if (mb !== null) payload.max_mbps = mb
   if (health.value) payload.health = true
+  if (kind === 'http' && smartDirect.value) payload.p2p_enabled = true
 
   submitting.value = true
   try {
@@ -296,6 +300,10 @@ async function submitEdit(): Promise<void> {
   // bandwidth cap when the user typed one.
   if (mb !== null) payload.max_mbps = mb
   payload.health = health.value
+  if (a.kind === 'http') {
+    payload.p2p_enabled = smartDirect.value && !a.p2p_hide_origin
+    payload.p2p_hide_origin = a.p2p_hide_origin ?? false
+  }
 
   submitting.value = true
   try {
@@ -403,6 +411,14 @@ function done(): void {
         {{ t('wizard.advHealth') }}
       </label>
       <p class="hint">{{ t('wizard.editHealthHint') }}</p>
+
+      <label v-if="app?.kind === 'http'" class="checkbox">
+        <input v-model="smartDirect" type="checkbox" :disabled="app?.p2p_hide_origin" />
+        {{ t('wizard.smartDirect') }}
+      </label>
+      <p v-if="app?.kind === 'http'" class="hint">
+        {{ app?.p2p_hide_origin ? t('wizard.smartDirectHidden') : t('wizard.smartDirectHint') }}
+      </p>
 
       <p v-if="formError" class="hint hint-danger" role="alert">{{ formError }}</p>
 
@@ -544,6 +560,14 @@ function done(): void {
           <span class="preview-label">{{ t('wizard.addressPreview') }}</span>
           <code>{{ previewText }}</code>
         </div>
+
+        <label v-if="accessMode === 'public' && protocol === 'http'" class="checkbox">
+          <input v-model="smartDirect" type="checkbox" />
+          {{ t('wizard.smartDirect') }}
+        </label>
+        <p v-if="accessMode === 'public' && protocol === 'http'" class="hint">
+          {{ t('wizard.smartDirectHint') }}
+        </p>
 
         <details class="advanced">
           <summary>{{ t('common.advanced') }}</summary>

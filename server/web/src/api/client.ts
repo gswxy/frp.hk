@@ -7,7 +7,10 @@
 import type {
   AppKind,
   AppView,
+  DirectStats,
   EnrollTokenView,
+  MeshACLRule,
+  MeshView,
   Overview,
   ServerInfo,
   ServerState,
@@ -119,6 +122,8 @@ export interface AppCreatePayload {
   secret?: string
   max_mbps?: number
   health?: boolean
+  p2p_enabled?: boolean
+  p2p_hide_origin?: boolean
 }
 
 export const apiCreateApp = (
@@ -133,6 +138,8 @@ export interface AppUpdatePayload {
   domains?: string[] | null
   max_mbps?: number | null
   health?: boolean
+  p2p_enabled?: boolean
+  p2p_hide_origin?: boolean
 }
 
 export const apiUpdateApp = (id: string, payload: AppUpdatePayload) =>
@@ -188,3 +195,31 @@ export const apiSaveSettings = (payload: {
 
 export const apiChangePassword = (current: string, newPassword: string) =>
   request<{ ok: true }>('POST', '/api/password', { current, new: newPassword })
+
+// ---- hybrid kernel: mesh + direct paths -----------------------------------
+
+export const apiMeshGet = () => request<MeshView>('GET', '/api/mesh')
+
+export const apiMeshSetEnabled = (enabled: boolean) =>
+  request<{ ok: true }>('POST', '/api/mesh/enabled', { enabled })
+
+export const apiMeshSetParams = (params: { cidr?: string; mtu?: number; relay_only?: boolean }) =>
+  request<{ ok: true }>('POST', '/api/mesh/params', params)
+
+export const apiMeshSetACLs = (acls: MeshACLRule[]) =>
+  request<{ ok: true }>('POST', '/api/mesh/acls', { acls })
+
+export const apiMeshJoin = (deviceId: string) =>
+  request<{ ok: true; virtual_ip: string }>('POST', '/api/mesh/members', {
+    device_id: deviceId,
+  })
+
+export const apiMeshLeave = (deviceId: string) =>
+  request<{ ok: true }>('DELETE', `/api/mesh/members/${encodeURIComponent(deviceId)}`)
+
+export const apiMeshSetRoutes = (deviceId: string, subnets: string[]) =>
+  request<{ ok: true }>('POST', `/api/mesh/members/${encodeURIComponent(deviceId)}/routes`, {
+    subnets,
+  })
+
+export const apiStatsDirect = () => request<DirectStats>('GET', '/api/stats/direct')

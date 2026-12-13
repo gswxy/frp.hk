@@ -7,8 +7,10 @@ import { computed, reactive } from 'vue'
 
 import {
   apiLogout,
+  apiMeshGet,
   apiOverview,
   apiServerInfo,
+  apiStatsDirect,
   apiStatsLive,
   apiState,
   ApiError,
@@ -17,6 +19,8 @@ import type {
   AppStatus,
   AppView,
   DeviceView,
+  DirectStats,
+  MeshView,
   Overview,
   ServerInfo,
   StatsLive,
@@ -34,6 +38,8 @@ interface ConsoleState {
   visitors: VisitorView[]
   serverInfo: ServerInfo | null
   lastRefreshed: number
+  mesh: MeshView | null
+  direct: DirectStats | null
 }
 
 export const store = reactive<ConsoleState>({
@@ -47,6 +53,8 @@ export const store = reactive<ConsoleState>({
   visitors: [],
   serverInfo: null,
   lastRefreshed: 0,
+  mesh: null,
+  direct: null,
 })
 
 let onUnauthorized: (() => void) | null = null
@@ -108,6 +116,17 @@ export async function refreshServerInfo(): Promise<void> {
   }
 }
 
+/** Mesh state + direct-path stats: slower cadence than live traffic. */
+export async function refreshKernelState(): Promise<void> {
+  try {
+    const [mesh, direct] = await Promise.all([apiMeshGet(), apiStatsDirect()])
+    store.mesh = mesh
+    store.direct = direct
+  } catch (e) {
+    handleAuthFailure(e)
+  }
+}
+
 /** Probe whether a session cookie exists (used by the login view). */
 export async function probeAuth(): Promise<boolean> {
   await refreshOverview()
@@ -118,9 +137,11 @@ export async function probeAuth(): Promise<boolean> {
 
 const OVERVIEW_MS = 5000
 const STATS_MS = 2000
+const KERNEL_MS = 8000
 
 let overviewTimer = 0
 let statsTimer = 0
+let kernelTimer = 0
 let pollDepth = 0
 
 function tickOverview(): void {
@@ -133,10 +154,16 @@ function tickStats(): void {
   void refreshStats()
 }
 
+function tickKernel(): void {
+  if (document.hidden) return
+  void refreshKernelState()
+}
+
 function onVisibility(): void {
   if (!document.hidden && pollDepth > 0) {
     void refreshOverview()
     void refreshStats()
+    void refreshKernelState()
   }
 }
 
@@ -145,8 +172,10 @@ export function startPolling(): void {
   if (pollDepth > 1) return
   void refreshOverview()
   void refreshStats()
+  void refreshKernelState()
   overviewTimer = window.setInterval(tickOverview, OVERVIEW_MS)
   statsTimer = window.setInterval(tickStats, STATS_MS)
+  kernelTimer = window.setInterval(tickKernel, KERNEL_MS)
   document.addEventListener('visibilitychange', onVisibility)
 }
 
@@ -155,8 +184,10 @@ export function stopPolling(): void {
   if (pollDepth > 0) return
   if (overviewTimer) window.clearInterval(overviewTimer)
   if (statsTimer) window.clearInterval(statsTimer)
+  if (kernelTimer) window.clearInterval(kernelTimer)
   overviewTimer = 0
   statsTimer = 0
+  kernelTimer = 0
   document.removeEventListener('visibilitychange', onVisibility)
 }
 

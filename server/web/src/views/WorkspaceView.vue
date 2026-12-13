@@ -13,6 +13,7 @@ import TopBar from '@/components/TopBar.vue'
 import DevicesSection from './sections/DevicesSection.vue'
 import AppsSection from './sections/AppsSection.vue'
 import VisitorsSection from './sections/VisitorsSection.vue'
+import MeshSection from './sections/MeshSection.vue'
 
 onMounted(() => {
   void refreshServerInfo()
@@ -46,21 +47,7 @@ onUnmounted(() => window.clearInterval(timer))
       <DevicesSection />
       <AppsSection />
       <VisitorsSection />
-
-      <!-- roadmap placeholder: clearly labeled as under development -->
-      <section class="card roadmap" aria-disabled="true">
-        <div class="roadmap-icon"><AppIcon name="network" :size="22" /></div>
-        <div class="roadmap-texts">
-          <div class="roadmap-head">
-            <h2 class="section-title">{{ t('workspace.roadmapTitle') }}</h2>
-            <span class="dev-badge">
-              <AppIcon name="clock" :size="12" />
-              {{ t('workspace.roadmapBadge') }}
-            </span>
-          </div>
-          <p class="roadmap-desc">{{ t('workspace.roadmapDesc') }}</p>
-        </div>
-      </section>
+      <MeshSection />
     </main>
   </div>
 </template>
