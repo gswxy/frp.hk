@@ -1,0 +1,16 @@
+{
+  "date": "2026-12-13",
+  "note": "loopback; real binaries, separate processes; RSS from /proc VmRSS",
+  "idle_rss_kb": {
+    "frphk-server": 84216,
+    "frphk-client": 10656
+  },
+  "loaded_rss_kb": {
+    "frphk-server": 90548,
+    "frphk-client": 14384
+  },
+  "concurrency": 8,
+  "mb_pushed": 512,
+  "seconds": 0.565,
+  "tcp_loopback_mbps": 7595.1
+}
