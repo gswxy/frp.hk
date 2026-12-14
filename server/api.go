@@ -388,21 +388,21 @@ type AccessView struct {
 }
 
 type AppView struct {
-	ID         string      `json:"id"`
-	DeviceID   string      `json:"device_id"`
-	Name       string      `json:"name"`
-	Kind       config.Kind `json:"kind"`
-	LocalAddr  string      `json:"local_addr"`
-	RemotePort int         `json:"remote_port"`
-	SubDomain  string      `json:"subdomain"`
-	Domains    []string    `json:"domains"`
-	Enabled    bool        `json:"enabled"`
-	P2PEnabled bool        `json:"p2p_enabled"`
-	P2PHideOrigin bool     `json:"p2p_hide_origin"`
-	Access     AccessView  `json:"access"`
-	Status     AppStatView `json:"status"`
-	WebStat    *protocol.WebStat `json:"web_stat,omitempty"`
-	CreatedAt  int64       `json:"created_at"`
+	ID            string            `json:"id"`
+	DeviceID      string            `json:"device_id"`
+	Name          string            `json:"name"`
+	Kind          config.Kind       `json:"kind"`
+	LocalAddr     string            `json:"local_addr"`
+	RemotePort    int               `json:"remote_port"`
+	SubDomain     string            `json:"subdomain"`
+	Domains       []string          `json:"domains"`
+	Enabled       bool              `json:"enabled"`
+	P2PEnabled    bool              `json:"p2p_enabled"`
+	P2PHideOrigin bool              `json:"p2p_hide_origin"`
+	Access        AccessView        `json:"access"`
+	Status        AppStatView       `json:"status"`
+	WebStat       *protocol.WebStat `json:"web_stat,omitempty"`
+	CreatedAt     int64             `json:"created_at"`
 }
 
 type VisitorView struct {
@@ -478,6 +478,20 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// appStatus also covers stored apps excluded from the device document.
+// Older clients cannot report these, and an old "running" report must
+// never hide a current validation error.
+func (s *Server) appStatus(a *store.App) AppStatView {
+	status := s.stat.Snapshot(a.ID)
+	if a.Enabled {
+		if err := appSpec(a).Validate(); err != nil {
+			status.State, status.LocalOK = protocol.StateError, false
+			status.LastError = err.Error()
+		}
+	}
+	return status
+}
+
 // appView renders one application with its real access address and status.
 func (s *Server) appView(a *store.App) AppView {
 	host := s.PublicHost()
@@ -486,7 +500,7 @@ func (s *Server) appView(a *store.App) AppView {
 		LocalAddr: a.LocalAddr, RemotePort: a.RemotePort, SubDomain: a.SubDomain,
 		Domains: a.Domains, Enabled: a.Enabled, CreatedAt: a.CreatedAt,
 		P2PEnabled: a.P2PEnabled, P2PHideOrigin: a.P2PHideOrigin,
-		Status: s.stat.Snapshot(a.ID),
+		Status: s.appStatus(a),
 	}
 	if a.P2PEnabled {
 		av.WebStat = s.webaccel.StatsFor(a.ID)
@@ -532,7 +546,7 @@ func (s *Server) handleStatsLive(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]AppStatView{}
 	for _, a := range apps {
-		out[a.ID] = s.stat.Snapshot(a.ID)
+		out[a.ID] = s.appStatus(a)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"apps": out, "now": time.Now().Unix()})
 }
@@ -617,6 +631,25 @@ func (s *Server) handleDeviceDelete(w http.ResponseWriter, r *http.Request) {
 
 // ---- apps --------------------------------------------------------------------
 
+// Validate the complete proposed app before allocating a port or saving it.
+// Normalize only after validation so a second trailing dot is never hidden.
+func validateAppInput(app *store.App, secret string) error {
+	app.SubDomain = strings.ToLower(app.SubDomain)
+	spec := appSpec(app)
+	spec.Secret = secret
+	if err := spec.Validate(); err != nil {
+		return err
+	}
+	if len(app.Domains) > 0 {
+		domains := make([]string, len(app.Domains))
+		for i, domain := range app.Domains {
+			domains[i] = config.NormalizeDomain(domain)
+		}
+		app.Domains = domains
+	}
+	return nil
+}
+
 func (s *Server) handleAppCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		DeviceID   string   `json:"device_id"`
@@ -646,35 +679,19 @@ func (s *Server) handleAppCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind := config.Kind(req.Kind)
-	spec := config.AppSpec{ID: "new", Name: req.Name, Kind: kind, Local: req.LocalAddr,
-		RemotePort: req.RemotePort, SubDomain: strings.ToLower(req.SubDomain),
-		Domains: req.Domains, MaxMbps: req.MaxMbps}
-	if kind == config.KindSTCP && req.Secret != "" {
-		spec.Secret = req.Secret
-	}
-	for i := range spec.Domains {
-		spec.Domains[i] = strings.ToLower(strings.TrimSuffix(spec.Domains[i], "."))
-	}
 	secretPlain := req.Secret
-	if kind == config.KindSTCP {
-		if secretPlain == "" {
-			secretPlain, err = GenerateSecret()
-			if err != nil {
-				apiError(w, http.StatusInternalServerError, protocol.CodeInternal, "")
-				return
-			}
+	if kind == config.KindSTCP && secretPlain == "" {
+		secretPlain, err = GenerateSecret()
+		if err != nil {
+			apiError(w, http.StatusInternalServerError, protocol.CodeInternal, "")
+			return
 		}
-		spec.Secret = secretPlain
-	}
-	if err := spec.Validate(); err != nil {
-		apiError(w, http.StatusBadRequest, protocol.CodeConfigInvalid, err.Error())
-		return
 	}
 
 	app := &store.App{
 		ID: "app-" + util.RandomID(8), DeviceID: device.ID, Name: req.Name,
 		Kind: kind, LocalAddr: req.LocalAddr, RemotePort: req.RemotePort,
-		SubDomain: spec.SubDomain, Domains: spec.Domains, MaxMbps: req.MaxMbps,
+		SubDomain: req.SubDomain, Domains: req.Domains, MaxMbps: req.MaxMbps,
 		HealthEnabled: req.Health, HealthInterval: 30, Enabled: true,
 	}
 	if kind == config.KindHTTP {
@@ -682,6 +699,10 @@ func (s *Server) handleAppCreate(w http.ResponseWriter, r *http.Request) {
 		// stronger privacy requirement.
 		app.P2PEnabled = req.P2PEnabled && !req.HideOrigin
 		app.P2PHideOrigin = req.HideOrigin
+	}
+	if err := validateAppInput(app, secretPlain); err != nil {
+		apiError(w, http.StatusBadRequest, protocol.CodeConfigInvalid, err.Error())
+		return
 	}
 	if kind == config.KindTCP || kind == config.KindUDP || kind == config.KindTLS {
 		port, err := s.pub.AllocatePort(kind, req.RemotePort)
@@ -721,14 +742,14 @@ func (s *Server) handleAppCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	app, err := s.st.GetApp(id)
+	current, err := s.st.GetApp(id)
 	if err != nil {
 		apiError(w, http.StatusNotFound, protocol.CodeAppNotFound, "")
 		return
 	}
 	var req struct {
-		Name       string   `json:"name"`
-		LocalAddr  string   `json:"local_addr"`
+		Name       *string  `json:"name"`
+		LocalAddr  *string  `json:"local_addr"`
 		RemotePort *int     `json:"remote_port"`
 		SubDomain  *string  `json:"subdomain"`
 		Domains    []string `json:"domains"`
@@ -741,30 +762,25 @@ func (s *Server) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "request.invalid", "")
 		return
 	}
-	if req.Name != "" {
-		app.Name = req.Name
+	// The file store returns a pointer to its live row. Work on a copy so
+	// a rejected partial edit cannot mutate the active configuration.
+	app := *current
+	if req.Name != nil {
+		app.Name = *req.Name
 	}
-	if req.LocalAddr != "" {
-		app.LocalAddr = req.LocalAddr
+	if req.LocalAddr != nil {
+		app.LocalAddr = *req.LocalAddr
 	}
-	if req.RemotePort != nil && *req.RemotePort != app.RemotePort {
-		if app.Kind == config.KindTCP || app.Kind == config.KindUDP || app.Kind == config.KindTLS {
-			port, err := s.pub.AllocatePort(app.Kind, *req.RemotePort)
-			if err != nil {
-				apiError(w, http.StatusConflict, protocol.CodePortUnavailable, err.Error())
-				return
-			}
-			s.pub.ReleasePort(app.RemotePort)
-			app.RemotePort = port
+	if req.RemotePort != nil {
+		switch app.Kind {
+		case config.KindTCP, config.KindUDP, config.KindTLS:
+			app.RemotePort = *req.RemotePort
 		}
 	}
 	if req.SubDomain != nil {
-		app.SubDomain = strings.ToLower(*req.SubDomain)
+		app.SubDomain = *req.SubDomain
 	}
 	if req.Domains != nil {
-		for i := range req.Domains {
-			req.Domains[i] = strings.ToLower(strings.TrimSuffix(req.Domains[i], "."))
-		}
 		app.Domains = req.Domains
 	}
 	if req.MaxMbps != nil {
@@ -784,30 +800,56 @@ func (s *Server) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := s.st.UpdateApp(app); err != nil {
+	if err := validateAppInput(&app, ""); err != nil {
+		apiError(w, http.StatusBadRequest, protocol.CodeConfigInvalid, err.Error())
+		return
+	}
+	changePort := app.RemotePort != current.RemotePort
+	if changePort {
+		port, err := s.pub.AllocatePort(app.Kind, app.RemotePort)
+		if err != nil {
+			apiError(w, http.StatusConflict, protocol.CodePortUnavailable, err.Error())
+			return
+		}
+		app.RemotePort = port
+	}
+	if err := s.st.UpdateApp(&app); err != nil {
+		if changePort {
+			s.pub.ReleasePort(app.RemotePort)
+		}
 		apiError(w, http.StatusInternalServerError, protocol.CodeInternal, "")
 		return
 	}
-	s.refreshApp(app)
+	if changePort {
+		s.pub.RemoveRoute(current)
+	}
+	s.refreshApp(&app)
 	if _, err := s.PushConfig(app.DeviceID); err != nil {
 		s.log.Warn("push config", "device", app.DeviceID, "err", err)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"app": s.appView(app)})
+	writeJSON(w, http.StatusOK, map[string]any{"app": s.appView(&app)})
 }
 
 func (s *Server) handleAppEnable(enabled bool) apiHandler {
 	return func(w http.ResponseWriter, r *http.Request) {
-		app, err := s.st.GetApp(r.PathValue("id"))
+		current, err := s.st.GetApp(r.PathValue("id"))
 		if err != nil {
 			apiError(w, http.StatusNotFound, protocol.CodeAppNotFound, "")
 			return
 		}
+		app := *current
+		if enabled {
+			if err := validateAppInput(&app, ""); err != nil {
+				apiError(w, http.StatusBadRequest, protocol.CodeConfigInvalid, err.Error())
+				return
+			}
+		}
 		app.Enabled = enabled
-		if err := s.st.UpdateApp(app); err != nil {
+		if err := s.st.UpdateApp(&app); err != nil {
 			apiError(w, http.StatusInternalServerError, protocol.CodeInternal, "")
 			return
 		}
-		s.refreshApp(app)
+		s.refreshApp(&app)
 		if _, err := s.PushConfig(app.DeviceID); err != nil {
 			s.log.Warn("push config", "device", app.DeviceID, "err", err)
 		}

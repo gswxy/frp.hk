@@ -13,7 +13,22 @@ import (
 	"github.com/gswxy/frp.hk/server/store"
 )
 
-// configManager helpers build per-device documents and push them.
+// appSpec is shared by API validation, route activation and device config.
+// Stored secret hashes never belong in a device document.
+func appSpec(a *store.App) config.AppSpec {
+	return config.AppSpec{
+		ID:         a.ID,
+		Name:       a.Name,
+		Kind:       a.Kind,
+		Local:      a.LocalAddr,
+		RemotePort: a.RemotePort,
+		SubDomain:  a.SubDomain,
+		Domains:    a.Domains,
+		MaxMbps:    a.MaxMbps,
+		P2PEnabled: a.P2PEnabled && !a.P2PHideOrigin,
+		Health:     config.Health{Enabled: a.HealthEnabled, IntervalSec: a.HealthInterval},
+	}
+}
 
 // buildConfig renders the authoritative configuration document for a device.
 func (s *Server) buildConfig(deviceID string) ([]byte, error) {
@@ -30,19 +45,16 @@ func (s *Server) buildConfig(deviceID string) ([]byte, error) {
 		if !a.Enabled {
 			continue
 		}
-		doc.Apps = append(doc.Apps, config.AppSpec{
-			ID:         a.ID,
-			Name:       a.Name,
-			Kind:       a.Kind,
-			Local:      a.LocalAddr,
-			RemotePort: a.RemotePort,
-			SubDomain:  a.SubDomain,
-			Domains:    a.Domains,
-			Secret:     "", // secrets are distributed only on app creation responses
-			MaxMbps:    a.MaxMbps,
-			P2PEnabled: a.P2PEnabled,
-			Health:     config.Health{Enabled: a.HealthEnabled, IntervalSec: a.HealthInterval},
-		})
+		spec := appSpec(a)
+		if err := spec.Validate(); err != nil {
+			// A legacy row must not prevent authentication or config sync.
+			// Bound diagnostics even if the rejected field was very large.
+			doc.AppErrors = append(doc.AppErrors, protocol.AppError{
+				ID: a.ID, Code: protocol.CodeConfigInvalid, Message: fmt.Sprintf("%.256s", err),
+			})
+			continue
+		}
+		doc.Apps = append(doc.Apps, spec)
 	}
 	visitors, err := s.st.ListVisitorsByDevice(deviceID)
 	if err != nil {

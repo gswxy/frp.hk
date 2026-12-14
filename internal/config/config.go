@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/gswxy/frp.hk/internal/protocol"
 )
 
 // Kind enumerates supported application kinds.
@@ -98,13 +100,13 @@ type MeshACLRule struct {
 // MeshSpec is the mesh portion of a device configuration. The server owns
 // the address plan; the client only consumes it.
 type MeshSpec struct {
-	Enabled    bool          `json:"enabled"`
-	NetworkID  string        `json:"network_id,omitempty"`
-	VirtualIP  string        `json:"virtual_ip,omitempty"` // this device's address
-	CIDR       string        `json:"cidr,omitempty"`       // the virtual subnet
-	MTU        int           `json:"mtu,omitempty"`        // default 1280
-	Peers      []MeshPeer    `json:"peers,omitempty"`
-	ACLs       []MeshACLRule `json:"acls,omitempty"`
+	Enabled   bool          `json:"enabled"`
+	NetworkID string        `json:"network_id,omitempty"`
+	VirtualIP string        `json:"virtual_ip,omitempty"` // this device's address
+	CIDR      string        `json:"cidr,omitempty"`       // the virtual subnet
+	MTU       int           `json:"mtu,omitempty"`        // default 1280
+	Peers     []MeshPeer    `json:"peers,omitempty"`
+	ACLs      []MeshACLRule `json:"acls,omitempty"`
 	// RelayOnly forces all mesh traffic through the server relay, e.g. when
 	// the administrator disables direct connections network-wide.
 	RelayOnly bool `json:"relay_only,omitempty"`
@@ -112,10 +114,13 @@ type MeshSpec struct {
 
 // Document is the full device configuration.
 type Document struct {
-	Version  int64         `json:"version"`
-	Apps     []AppSpec     `json:"apps"`
-	Visitors []VisitorSpec `json:"visitors,omitempty"`
-	Mesh     *MeshSpec     `json:"mesh,omitempty"`
+	Version int64     `json:"version"`
+	Apps    []AppSpec `json:"apps"`
+	// AppErrors describes rejected apps omitted from Apps. Older clients
+	// ignore it and still apply the valid subset, including removals.
+	AppErrors []protocol.AppError `json:"app_errors,omitempty"`
+	Visitors  []VisitorSpec       `json:"visitors,omitempty"`
+	Mesh      *MeshSpec           `json:"mesh,omitempty"`
 	// WebP2PKey verifies browser direct-connection tokens when smart
 	// direct is enabled for any local HTTP app. Distributed only over the
 	// authenticated control channel.
@@ -219,18 +224,20 @@ func (m *MeshSpec) validate() error {
 	return nil
 }
 
-// Validate checks a single application spec.
-func (a *AppSpec) Validate() error { return a.validate(-1) }
+// NormalizeDomain accepts a single trailing DNS root dot.
+func NormalizeDomain(domain string) string {
+	return strings.ToLower(strings.TrimSuffix(domain, "."))
+}
+
+// Validate checks a single application using the same rules as a document.
+func (a AppSpec) Validate() error { return a.validate(-1) }
 
 func (a *AppSpec) validate(index int) error {
 	label := fmt.Sprintf("app %d", index)
 	if index < 0 {
 		label = "app"
 	}
-	if !idRe.MatchString(a.ID) && a.ID != "" {
-		return fmt.Errorf("%s: invalid id", label)
-	}
-	if index >= 0 && a.ID == "" {
+	if !idRe.MatchString(a.ID) {
 		return fmt.Errorf("%s: invalid id", label)
 	}
 	if strings.TrimSpace(a.Name) == "" {
@@ -254,7 +261,7 @@ func (a *AppSpec) validate(index int) error {
 	}
 	if a.Kind == KindHTTP {
 		for _, dm := range a.Domains {
-			if !domainRe.MatchString(strings.ToLower(strings.TrimSuffix(dm, "."))) {
+			if !domainRe.MatchString(NormalizeDomain(dm)) {
 				return fmt.Errorf("%s: invalid domain %q", label, dm)
 			}
 		}

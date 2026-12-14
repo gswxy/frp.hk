@@ -51,6 +51,27 @@ func TestValidateHTTP(t *testing.T) {
 	}
 }
 
+func TestHTTPDomainRulesMatchDeviceDocument(t *testing.T) {
+	for _, tc := range []struct {
+		domain string
+		valid  bool
+	}{
+		{"localhost", false},
+		{"LoCalHost.", false},
+		{"App.Localhost.", true},
+		{"blog.example.com..", false},
+		{"bad domain", false},
+	} {
+		a := validApp()
+		a.Kind = KindHTTP
+		a.Domains = []string{"site.example.com", tc.domain}
+		doc := Document{Apps: []AppSpec{a}}
+		if (a.Validate() == nil) != tc.valid || (doc.Validate() == nil) != tc.valid {
+			t.Errorf("wrong domain policy for %q", tc.domain)
+		}
+	}
+}
+
 func TestValidateSTCP(t *testing.T) {
 	a := validApp()
 	a.Kind = KindSTCP

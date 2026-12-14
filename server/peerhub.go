@@ -210,7 +210,7 @@ func (h *PeerHub) authorizeSTCP(ds *deviceSession, req protocol.PeerNegotiate) b
 			continue
 		}
 		app, err := h.srv.st.GetApp(v.TargetAppID)
-		if err != nil || app.Kind != config.KindSTCP || !app.Enabled {
+		if err != nil || app.Kind != config.KindSTCP || !app.Enabled || appSpec(app).Validate() != nil {
 			continue
 		}
 		if app.DeviceID != req.PeerID {

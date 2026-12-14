@@ -49,10 +49,10 @@ func (m *acmeManager) get() *autocert.Manager {
 		m.log.Warn("acme cache dir unavailable; certificates will re-issue per restart", "err", err)
 	}
 	mgr := &autocert.Manager{
-		Prompt:     autocert.AcceptTOS,
-		Cache:      autocert.DirCache(cacheDir),
-		Email:      m.srv.cfg.Server.ACMEEmail,
-		HostPolicy: m.hostPolicy,
+		Prompt:      autocert.AcceptTOS,
+		Cache:       autocert.DirCache(cacheDir),
+		Email:       m.srv.cfg.Server.ACMEEmail,
+		HostPolicy:  m.hostPolicy,
 		RenewBefore: renewWindow,
 	}
 	m.manager = mgr
@@ -71,7 +71,7 @@ func (m *acmeManager) allowedHosts() map[string]bool {
 	apps, err := m.srv.st.ListAllApps()
 	if err == nil {
 		for _, a := range apps {
-			if a.Kind != "http" || !a.Enabled {
+			if a.Kind != "http" || !a.Enabled || appSpec(a).Validate() != nil {
 				continue
 			}
 			for _, d := range a.Domains {

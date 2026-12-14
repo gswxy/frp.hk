@@ -423,7 +423,9 @@ func (s *Server) serveDeviceSession(sess transport.Link, device *store.Device, r
 			if err := protocol.Unmarshal(frame.Body, &ack); err != nil {
 				return err
 			}
-			ds.SetAppliedVersion(ack.Version)
+			if ack.OK {
+				ds.SetAppliedVersion(ack.Version)
+			}
 			// Per-app errors ride on an OK ack too (the rest of the
 			// document applied); surface them or a broken mesh/visitor
 			// stays invisible.
@@ -546,7 +548,7 @@ func (s *Server) handleVisitorOpen(ds *deviceSession, f *protocol.Frame) {
 		return
 	}
 	app, err := s.st.GetApp(visitor.TargetAppID)
-	if err != nil || app.Kind != config.KindSTCP || !app.Enabled {
+	if err != nil || app.Kind != config.KindSTCP || !app.Enabled || appSpec(app).Validate() != nil {
 		s.visitorDenied(ds, &open, protocol.CodeAppNotFound, "target app missing or not private")
 		return
 	}

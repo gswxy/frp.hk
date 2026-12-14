@@ -110,10 +110,10 @@ func (pm *PublicManager) OnDeviceOnline(deviceID string) {
 		pm.log.Error("list apps for online device", "device", deviceID, "err", err)
 		return
 	}
-	visitors, _ := pm.srv.st.ListVisitorsByDevice(deviceID)
-	_ = visitors
 	for _, a := range apps {
-		if !a.Enabled {
+		// Config errors are reflected in appStatus, not in the runtime
+		// counters, so a repaired row clears its error immediately.
+		if !a.Enabled || appSpec(a).Validate() != nil {
 			continue
 		}
 		if err := pm.activateRoute(a); err != nil {
@@ -666,12 +666,16 @@ func (pm *PublicManager) lookupHTTPRoute(host string) *route {
 		if a.Kind != config.KindHTTP || !a.Enabled {
 			continue
 		}
+		matches := a.SubDomain != "" && subHost != "" && host == a.SubDomain+"."+subHost
 		for _, d := range a.Domains {
-			if strings.TrimSuffix(strings.ToLower(d), ".") == host {
-				return pm.httpRouteFor(a)
+			if config.NormalizeDomain(d) == host {
+				matches = true
+				break
 			}
 		}
-		if a.SubDomain != "" && subHost != "" && host == a.SubDomain+"."+subHost {
+		// Skip a malformed legacy app even when one alias is valid. A
+		// healthy app later in the list may serve the same hostname.
+		if matches && appSpec(a).Validate() == nil {
 			return pm.httpRouteFor(a)
 		}
 	}

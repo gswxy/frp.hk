@@ -53,7 +53,10 @@ func (c *Client) applyDocument(ctx context.Context, version int64, payload []byt
 		newVisitors[v.ID] = v
 	}
 
-	var applyErrs []protocol.AppError
+	applyErrs := doc.AppErrors
+	for _, e := range applyErrs {
+		c.log.Warn("server skipped invalid app", "app", e.ID, "code", e.Code, "detail", e.Message)
+	}
 
 	// Stop apps that disappeared or changed.
 	for id, rt := range c.active {
