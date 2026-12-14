@@ -91,7 +91,7 @@ const rows = computed<RowModel[]>(() =>
     const st = live[app.id] ?? app.status
     const merged: AppView = { ...app, status: st }
     return {
-      app,
+      app: merged,
       deviceName: deviceById(app.device_id)?.name ?? app.device_id,
       status: appStatus(merged, deviceById(app.device_id)),
       conns: t('app.conns', { active: formatNumber(st.conns_active), total: formatNumber(st.conns_total) }),

@@ -215,7 +215,7 @@ function back(): void {
 function parseDomains(): string[] {
   return domains.value
     .split(/[,，\s]+/)
-    .map((s) => s.trim().replace(/\.$/, ''))
+    .map((s) => s.trim())
     .filter(Boolean)
 }
 

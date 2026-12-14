@@ -11,6 +11,7 @@ export type AppStatusKind =
   | 'paused'
   | 'device_offline'
   | 'syncing'
+  | 'error'
   | 'local_error'
   | 'unknown'
 
@@ -61,6 +62,15 @@ export function appStatus(app: AppView, device: DeviceView | undefined): AppStat
     }
   }
   const st = app.status
+  if (st.state === 'error') {
+    return {
+      kind: 'error',
+      labelKey: 'app.statusError',
+      descKey: 'app.statusErrorDesc',
+      tone: 'danger',
+      icon: 'warning',
+    }
+  }
   if (st.state === 'running' && st.local_ok) {
     return {
       kind: 'running',
