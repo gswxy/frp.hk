@@ -552,7 +552,9 @@ func (pm *PublicManager) StartVhostServers() error {
 
 // httpHandler builds the Host-routed reverse proxy handler.
 func (pm *PublicManager) httpHandler(https bool) http.Handler {
-	return pm.srv.webaccel.serveSDK(pm.srv.HandleBrowserAPI(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Only static SDK files are independent of the host. Signaling needs
+	// the matched app in the request context.
+	return pm.srv.webaccel.serveSDK(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower(r.Host)
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
@@ -567,7 +569,7 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/.frphk/") {
 			if route.app.P2PEnabled && !route.app.P2PHideOrigin {
 				r = r.WithContext(context.WithValue(r.Context(), ctxKeyApp{}, route.app))
-				pm.srv.HandleBrowserAPI(nil)(w, r)
+				pm.srv.HandleBrowserAPI(http.NotFound)(w, r)
 				return
 			}
 			http.NotFound(w, r)
@@ -650,7 +652,7 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 			},
 		}
 		rp.ServeHTTP(w, r)
-	})))
+	}))
 }
 
 // lookupHTTPRoute finds an HTTP app by exact domain or subdomain wildcard.

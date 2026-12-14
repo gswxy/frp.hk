@@ -44,6 +44,9 @@ type ServerConfig struct {
 	// QuicBind optionally accepts device control sessions over QUIC
 	// (host:port, UDP). Empty keeps the TLS+TCP control plane only.
 	QuicBind string `toml:"quic_bind"`
+	// PublicIP overrides the auto-detected address for browser STUN
+	// when the server sits behind a public IP mapping.
+	PublicIP string `toml:"public_ip"`
 	// RelayOnly disables device-to-device direct connections; every peer
 	// flow is relayed through this server.
 	RelayOnly bool `toml:"relay_only"`

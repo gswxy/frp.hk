@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,17 +39,17 @@ type WebAccel struct {
 
 // webSession is one browser direct-connection negotiation.
 type webSession struct {
-	id         string
-	appID      string
-	deviceID   string
-	created    time.Time
-	expires    time.Time
-	offer      json.RawMessage
-	answer     json.RawMessage
-	answerErr  string
-	answered   chan struct{}
-	ip         string
-	delivered  bool
+	id        string
+	appID     string
+	deviceID  string
+	created   time.Time
+	expires   time.Time
+	offer     json.RawMessage
+	answer    json.RawMessage
+	answerErr string
+	answered  chan struct{}
+	ip        string
+	delivered bool
 }
 
 // webSessionTTL bounds the whole negotiation; browsers that never finish
@@ -221,6 +222,15 @@ func (w *WebAccel) WaitAnswer(sid string, timeout time.Duration) ([]byte, string
 // StunURL returns the self-hosted STUN endpoint for browsers, or "" when
 // the UDP surface is off.
 func (w *WebAccel) StunURL() string {
+	port := w.srv.cfg.Server.PunchPort
+	if port <= 0 {
+		return ""
+	}
+	// The bind address is often private (cloud VPC); browsers on the
+	// internet need the operator-declared public address.
+	if ip := w.srv.cfg.Server.PublicIP; ip != "" {
+		return "stun:" + net.JoinHostPort(ip, strconv.Itoa(port))
+	}
 	p1, _, _ := w.srv.udp.PublicProbeAddrs()
 	if p1 == "" {
 		return ""
