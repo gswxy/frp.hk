@@ -8,9 +8,9 @@
 
 | 平台 | 实现 | 验证边界 |
 | --- | --- | --- |
-| [Android](../mobile/android) | Java 应用、`VpnService` 和连接 Go 的 JNI 桥接层 | arm64 APK 已完成本地构建与测试密钥签名。真机运行尚待验证 |
+| [Android](../mobile/android) | Java 应用、`VpnService` 和连接 Go 的 JNI 桥接层 | ARM64 与 x86_64 APK 已用本地测试密钥签名并[发布](https://github.com/gswxy/frp.hk/releases/tag/v0.2.0-alpha.1)。真机运行尚待验证 |
 | [iOS 与 iPadOS](../mobile/ios/README.zh-CN.md) | SwiftUI 主应用与 Packet Tunnel 扩展，脚本生成 Xcode 工程 | Linux 已生成 Objective-C 绑定，使用 Swift 6.1.3 编译并通过路由测试。Xcode 构建、签名和真机运行仍待验证 |
-| [HarmonyOS](../mobile/harmony) | Stage 工程源码、ArkTS VPN 扩展与原生桥接层 | SDK 构建、签名与设备验证待完成 |
+| [HarmonyOS](../mobile/harmony) | Stage 工程源码、ArkTS VPN 扩展与原生桥接层 | 桥接层、双向包转发和路由策略已通过 Linux 宿主机测试。SDK 构建、签名与设备验证待完成 |
 
 移动客户端独立于桌面系统归档。请使用测试设备和非敏感流量。此 Alpha 版本尚未在应用商店分发。
 

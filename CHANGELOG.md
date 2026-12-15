@@ -2,7 +2,7 @@
 
 [简体中文](CHANGELOG.zh-CN.md) · [Overview](README.md) · [Platform matrix](docs/platforms.md)
 
-## v0.2.0-alpha.1 · Unreleased
+## [v0.2.0-alpha.1](https://github.com/gswxy/frp.hk/releases/tag/v0.2.0-alpha.1) · 2026-12-15
 
 ### Before upgrading
 

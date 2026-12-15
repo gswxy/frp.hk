@@ -2,7 +2,7 @@
 
 [English](CHANGELOG.md) · [概览](README.zh-CN.md) · [平台矩阵](docs/platforms.zh-CN.md)
 
-## v0.2.0-alpha.1 · 尚未发布
+## [v0.2.0-alpha.1](https://github.com/gswxy/frp.hk/releases/tag/v0.2.0-alpha.1) · 2026-12-15
 
 ### 升级前
 

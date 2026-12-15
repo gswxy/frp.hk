@@ -27,7 +27,7 @@
 
 ### 1. 准备两个二进制文件
 
-如果 [Releases](https://github.com/gswxy/frp.hk/releases) 已提供对应版本，可下载配套的服务端和客户端。也可以在源码目录里用 Go 1.26.4 和 Make 构建。构建时会嵌入仓库中已有的控制台。
+从 [v0.2.0-alpha.1](https://github.com/gswxy/frp.hk/releases/tag/v0.2.0-alpha.1) 下载配套的服务端和客户端。也可以在源码目录里用 Go 1.26.4 和 Make 构建。构建时会嵌入仓库中已有的控制台。
 
 ```sh
 make build VERSION=v0.2.0-alpha.1

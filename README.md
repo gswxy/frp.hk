@@ -27,7 +27,7 @@ The example uses a Linux server and an enrolled device. Only the device control 
 
 ### 1. Get the two binaries
 
-Use a matching pair from [Releases](https://github.com/gswxy/frp.hk/releases) if available, or build from source with Go 1.26.4 and Make. The build embeds the console already in this repository.
+Download a matching server and client from [v0.2.0-alpha.1](https://github.com/gswxy/frp.hk/releases/tag/v0.2.0-alpha.1), or build from source with Go 1.26.4 and Make. The build embeds the console already in this repository.
 
 ```sh
 make build VERSION=v0.2.0-alpha.1
