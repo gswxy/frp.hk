@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   emulator:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -24,15 +24,19 @@ jobs:
           go-version-file: go.mod
       - name: Prepare disposable emulator
         run: |
-          sdkmanager 'system-images;android-35;default;x86_64' 'platforms;android-35' 'build-tools;35.0.0' 'emulator'
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          sdkmanager 'system-images;android-35;default;x86_64' 'platforms;android-35' 'build-tools;35.0.0'
+          test -x "$ANDROID_HOME/emulator/emulator" || sdkmanager 'emulator'
           echo no | avdmanager create avd --force --name Mesh --package 'system-images;android-35;default;x86_64'
           if [[ ! -w /dev/kvm ]]; then sudo chown "$USER" /dev/kvm; fi
-          "$ANDROID_HOME/emulator/emulator" @Mesh -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect >"$RUNNER_TEMP/boot.log" 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" @Mesh -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader >"$RUNNER_TEMP/boot.log" 2>&1 &
       - name: Build a local x86_64 test APK
         run: |
           export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
           export BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
-          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          export ANDROID_NDK_HOME="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          test -n "$ANDROID_NDK_HOME"
           ABI=x86_64 mobile/android/build.sh
           openssl rand -hex 24 > "$RUNNER_TEMP/pass"
           keytool -genkeypair -keyalg RSA -validity 2 -keystore "$RUNNER_TEMP/temp.p12" \
