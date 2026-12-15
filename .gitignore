@@ -23,3 +23,11 @@ Thumbs.db
 
 # Local benchmark run data (never commit: contains generated keys)
 /bench-run-data/
+
+# Private handoffs and local signing files
+/HANDOFF.md
+*.p12
+*.jks
+*.keystore
+*.apk
+*.idsig
