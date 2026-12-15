@@ -1,0 +1,36 @@
+{
+  // Merge these entries into the corresponding files in an API 22+
+  // Native C++ Stage application. Keep existing application identifiers.
+  "module.json5": {
+    "module": {
+      "requestPermissions": [
+        { "name": "ohos.permission.INTERNET" }
+      ],
+      "extensionAbilities": [
+        {
+          "name": "MeshVpnAbility",
+          "srcEntry": "./ets/mesh/MeshVpnAbility.ets",
+          "type": "vpn",
+          "exported": false
+        }
+      ]
+    }
+  },
+  "main_pages.json": {
+    "src": [ "pages/Mesh" ]
+  },
+  "oh-package.json5": {
+    "dependencies": {
+      "libfrphk.so": "file:./src/main/cpp/types/libfrphk"
+    }
+  },
+  "build-profile.json5": {
+    "apiType": "stageMode",
+    "buildOption": {
+      "externalNativeOptions": {
+        "path": "./src/main/cpp/CMakeLists.txt",
+        "abiFilters": [ "arm64-v8a" ]
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.16)
+project(frphk_vpn LANGUAGES CXX)
+if(DEFINED PACKAGE_FIND_FILE)
+    include(${PACKAGE_FIND_FILE})
+endif()
+add_library(frphk_core SHARED IMPORTED)
+set_target_properties(frphk_core PROPERTIES
+    IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/../../../libs/arm64-v8a/libfrphk_core.so")
+add_library(frphk SHARED mesh_napi.cpp pump.cpp)
+target_include_directories(frphk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated")
+target_compile_features(frphk PRIVATE cxx_std_17)
+target_compile_options(frphk PRIVATE -fexceptions -Wall -Wextra)
+target_link_libraries(frphk PRIVATE frphk_core libace_napi.z.so)
