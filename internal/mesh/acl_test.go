@@ -64,8 +64,8 @@ func TestACLDenyPeerPort(t *testing.T) {
 	}
 }
 
-func TestACLAllowOverridesDenyForSpecificPeer(t *testing.T) {
-	// Deny everyone, allow dev-b explicitly (later rule wins for its match).
+func TestACLDenyWinsOverLaterAllow(t *testing.T) {
+	// A later allow cannot punch an exception through a matching deny.
 	s := compileACLs([]config.MeshACLRule{
 		{DestCIDR: "10.1.0.0/24", Action: "deny"},
 		{SourcePeer: "dev-b", DestCIDR: "10.1.0.0/24", Action: "allow"},
@@ -73,8 +73,8 @@ func TestACLAllowOverridesDenyForSpecificPeer(t *testing.T) {
 	if s.allow("dev-a", tcpPacket("10.1.0.2", 80)) {
 		t.Fatal("dev-a must be denied")
 	}
-	if !s.allow("dev-b", tcpPacket("10.1.0.2", 80)) {
-		t.Fatal("dev-b must be allowed")
+	if s.allow("dev-b", tcpPacket("10.1.0.2", 80)) {
+		t.Fatal("matching deny must take precedence")
 	}
 }
 

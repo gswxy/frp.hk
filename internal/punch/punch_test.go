@@ -151,3 +151,23 @@ func TestRelayDatagramFraming(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyPeerTLSRequiresGrantedKey(t *testing.T) {
+	keyA, privA, _ := ed25519.GenerateKey(rand.Reader)
+	keyB, privB, _ := ed25519.GenerateKey(rand.Reader)
+	a, err := peerTLS(privA, keyB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := peerTLS(privB, keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.VerifyPeerCertificate(a.Certificates[0].Certificate, nil); err != nil {
+		t.Fatal(err)
+	}
+	if b.VerifyPeerCertificate(b.Certificates[0].Certificate, nil) == nil ||
+		b.VerifyPeerCertificate(nil, nil) == nil {
+		t.Fatal("accepted a certificate outside the grant")
+	}
+}

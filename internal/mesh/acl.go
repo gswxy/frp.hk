@@ -56,8 +56,6 @@ func (s *aclSet) allowSelf(selfID string, packet []byte) bool {
 func (s *aclSet) verdict(source string, packet []byte) bool {
 	proto, port := TransportProto(packet)
 	dst := destinationIP(packet)
-	verdict := true // default allow
-	matched := false
 	for _, r := range s.rules {
 		if r.source != "" && r.source != "*" && r.source != source {
 			continue
@@ -71,11 +69,9 @@ func (s *aclSet) verdict(source string, packet []byte) bool {
 		if r.port != 0 && r.port != port {
 			continue
 		}
-		matched = true
-		verdict = !r.deny
+		if r.deny {
+			return false
+		}
 	}
-	if !matched {
-		return true
-	}
-	return verdict
+	return true
 }

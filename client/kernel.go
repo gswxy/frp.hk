@@ -21,9 +21,7 @@ type pathAgent struct {
 	sock *net.UDPConn // the shared punch/probe socket
 	use  sync.Mutex   // serializes probes and punches on that socket
 
-	last    *natprobe.Result
-	stopped chan struct{}
-	once    sync.Once
+	last *natprobe.Result
 }
 
 // probeAddrs are the server's probe endpoints (v4 preferred).
@@ -94,22 +92,24 @@ func (p *pathAgent) socket() (*net.UDPConn, error) {
 // run performs an initial probe, reports to the server and re-probes on
 // network changes or a timer. It exits with the control session.
 func (p *pathAgent) run(ctx context.Context, sess transport.Link) {
-	p.stopped = make(chan struct{})
-	defer p.once.Do(func() { close(p.stopped) })
-
 	probeAndReport := func() {
 		a1, a2, cone, ok := p.probeEndpoints()
 		if !ok {
 			return
 		}
+		// Acquire ownership before looking up the socket. A concurrent
+		// punch can transfer it to QUIC while we wait for the lock.
+		p.use.Lock()
+		if ctx.Err() != nil {
+			p.use.Unlock()
+			return
+		}
 		sock, err := p.socket()
 		if err != nil {
+			p.use.Unlock()
 			p.c.log.Warn("probe socket unavailable", "err", err)
 			return
 		}
-		// Probes and punches share one socket (and therefore one NAT
-		// mapping); whoever holds the mutex owns its reads.
-		p.use.Lock()
 		res, err := natprobe.ProbeOn(sock, p.c.st.DeviceID, a1, a2, cone, 6*time.Second)
 		p.use.Unlock()
 		if err != nil {
@@ -145,8 +145,6 @@ func (p *pathAgent) run(ctx context.Context, sess transport.Link) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-sessDone(sess):
-			return
 		case <-watch.Changed():
 			// Network changed (interface or address set): re-probe soon so
 			// the server's view of our endpoints stays current.
@@ -157,19 +155,6 @@ func (p *pathAgent) run(ctx context.Context, sess transport.Link) {
 			probeAndReport()
 		}
 	}
-}
-
-// sessDone signals control session termination generically: Link has no
-// Done channel, so the caller checks closed state via a poller.
-func sessDone(sess transport.Link) <-chan struct{} {
-	ch := make(chan struct{})
-	go func() {
-		for !sess.IsClosed() {
-			time.Sleep(500 * time.Millisecond)
-		}
-		close(ch)
-	}()
-	return ch
 }
 
 // adoptSocket hands the current socket to a direct peer link: future
@@ -183,6 +168,8 @@ func (p *pathAgent) adoptSocket() {
 // resetSocket drops the shared socket so the next probe rebinds (and
 // punches from a fresh port after network switches).
 func (p *pathAgent) resetSocket() {
+	p.use.Lock()
+	defer p.use.Unlock()
 	p.mu.Lock()
 	old := p.sock
 	p.sock = nil

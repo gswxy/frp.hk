@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,11 +51,12 @@ type Stats struct {
 
 // Node is one device's virtual network interface.
 type Node struct {
-	spec *config.MeshSpec
-	dev  tun.Device
+	selfID string
+	spec   *config.MeshSpec
+	dev    tun.Device
 
 	mu    sync.RWMutex
-	peers map[string]*peerEntry // by device id
+	peers map[string]PeerConn // configured peers, nil while disconnected
 	route *routeTable
 
 	acls *aclSet
@@ -70,15 +73,9 @@ type Logger interface {
 	Error(msg string, args ...any)
 }
 
-type peerEntry struct {
-	id      string
-	virtual net.IP
-	conn    PeerConn
-}
-
 // New creates (but does not start) a mesh node. The TUN device is named
 // frphk0 on platforms supporting named devices.
-func New(spec *config.MeshSpec, log Logger) (*Node, error) {
+func New(spec *config.MeshSpec, selfID string, log Logger) (*Node, error) {
 	if spec == nil || !spec.Enabled {
 		return nil, errors.New("mesh: not enabled")
 	}
@@ -89,76 +86,110 @@ func New(spec *config.MeshSpec, log Logger) (*Node, error) {
 	if mtu == 0 {
 		mtu = DefaultMTU
 	}
-	dev, err := tun.CreateTUN("frphk0", mtu)
+	name := "frphk0"
+	switch runtime.GOOS {
+	case "darwin":
+		name = "utun"
+	case "openbsd":
+		name = "tun"
+	}
+	dev, err := tun.CreateTUN(name, mtu)
 	if err != nil {
 		return nil, fmt.Errorf("mesh: create tun: %w", err)
 	}
-	n := &Node{
-		spec:  spec,
-		dev:   dev,
-		peers: map[string]*peerEntry{},
-		route: newRouteTable(),
-		acls:  compileACLs(spec.ACLs),
-		log:   log,
-	}
-	for _, p := range spec.Peers {
-		n.route.addPeer(p.DeviceID, p.VirtualIP)
-		for _, r := range p.Routes {
-			n.route.addSubnet(p.DeviceID, r.CIDR)
-		}
-	}
+	n := &Node{selfID: selfID, dev: dev, log: log}
+	n.Configure(spec)
 	return n, nil
 }
 
-// Configure applies an updated mesh spec: peers and routes are rebuilt,
-// existing links are preserved when the peer still exists.
+// Configure atomically publishes the peer set, routing table and ACLs.
+// Retire removed paths outside the lock: Close may block on the transport.
 func (n *Node) Configure(spec *config.MeshSpec) {
 	if spec == nil || !spec.Enabled {
 		return
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.spec = spec
-	n.acls = compileACLs(spec.ACLs)
 	rt := newRouteTable()
+	acl := compileACLs(spec.ACLs)
 	for _, p := range spec.Peers {
 		rt.addPeer(p.DeviceID, p.VirtualIP)
 		for _, r := range p.Routes {
 			rt.addSubnet(p.DeviceID, r.CIDR)
 		}
-		if e, ok := n.peers[p.DeviceID]; ok {
-			e.virtual = net.ParseIP(p.VirtualIP)
+	}
+	n.mu.Lock()
+	old := n.peers
+	n.peers = make(map[string]PeerConn, len(spec.Peers))
+	for _, p := range spec.Peers {
+		conn := old[p.DeviceID]
+		if conn != nil && (!spec.RelayOnly || conn.Path() == "relay") {
+			n.peers[p.DeviceID] = conn
+			delete(old, p.DeviceID)
+		} else {
+			n.peers[p.DeviceID] = nil
 		}
 	}
-	n.route = rt
+	n.spec, n.route, n.acls = spec, rt, acl
+	n.mu.Unlock()
+	closePeers(old)
 }
 
-// SetPeerConn installs the transport for one peer.
+func closePeers(peers map[string]PeerConn) {
+	for _, conn := range peers {
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+}
+
+// HasPeer is used by link repair to avoid renegotiating removed members.
+func (n *Node) HasPeer(peerID string) bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	_, ok := n.peers[peerID]
+	return ok
+}
+
+// SetPeerConn installs a transport only while the grant is still applicable.
 func (n *Node) SetPeerConn(peerID string, conn PeerConn) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	if e, ok := n.peers[peerID]; ok && e.conn != nil {
-		_ = e.conn.Close()
+	old, member := n.peers[peerID]
+	if !member || n.closed.Load() || !conn.Healthy() || (n.spec.RelayOnly && conn.Path() != "relay") {
+		n.mu.Unlock()
+		_ = conn.Close()
+		return
 	}
-	n.peers[peerID] = &peerEntry{id: peerID, conn: conn}
+	n.peers[peerID] = conn
+	n.mu.Unlock()
+	if old != nil && old != conn {
+		_ = old.Close()
+	}
 	n.log.Info("mesh peer link set", "peer", peerID, "path", conn.Path())
 }
 
-// PeerLinkDown removes a peer transport (config change or link death).
-func (n *Node) PeerLinkDown(peerID string) {
+// PeerLinkDown never removes a replacement installed while the old
+// reader was exiting.
+func (n *Node) PeerLinkDown(peerID string, conn PeerConn) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	delete(n.peers, peerID)
+	if n.peers[peerID] == conn {
+		n.peers[peerID] = nil
+	}
 }
 
 // VirtualIP returns this node's address.
-func (n *Node) VirtualIP() string { return n.spec.VirtualIP }
+func (n *Node) VirtualIP() string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.spec.VirtualIP
+}
 
 // InterfaceName returns the TUN device's system name.
 func (n *Node) InterfaceName() (string, error) { return n.dev.Name() }
 
 // MTU returns the negotiated MTU.
 func (n *Node) MTU() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	if n.spec.MTU > 0 {
 		return n.spec.MTU
 	}
@@ -183,7 +214,7 @@ func (n *Node) StatsSnapshot() (rx, tx, dropped, aclDenied int64) {
 const maxTunRead = 64 * 1024
 
 func (n *Node) Run(stop <-chan struct{}) error {
-	buf := make([]byte, maxTunRead)
+	buf := make([]byte, tunHeadroom+maxTunRead)
 	sizes := make([]int, 1)
 	for {
 		select {
@@ -191,7 +222,7 @@ func (n *Node) Run(stop <-chan struct{}) error {
 			return nil
 		default:
 		}
-		count, err := n.dev.Read([][]byte{buf}, sizes, 0)
+		count, err := n.dev.Read([][]byte{buf}, sizes, tunHeadroom)
 		if err != nil {
 			if n.closed.Load() || errors.Is(err, io.EOF) {
 				return nil
@@ -205,34 +236,38 @@ func (n *Node) Run(stop <-chan struct{}) error {
 			continue
 		}
 		for i := 0; i < count; i++ {
-			n.routeOutbound(buf[:sizes[i]])
+			n.routeOutbound(buf[tunHeadroom : tunHeadroom+sizes[i]])
 		}
 	}
 }
 
-// tunWriteHeadroom reserves space before the packet for the TUN layer.
+// tunHeadroom reserves space before the packet for the TUN layer.
+// Darwin and BSD devices require four bytes of headroom on reads as well.
 // Devices created with virtio-net headers (modern Linux default in the
 // wireguard TUN crate) require the writer to pass an offset of at least
 // the 10-byte virtio header; wireguard-go's device uses the same
 // technique with a larger fixed offset.
-const tunWriteHeadroom = 16
+const tunHeadroom = 16
 
 // Inject writes one packet from a peer into the TUN device after the ACL
 // verdict. It never blocks the caller's read loop for long.
-func (n *Node) Inject(fromPeer string, packet []byte) {
+func (n *Node) Inject(fromPeer string, conn PeerConn, packet []byte) {
 	if len(packet) < 20 || n.closed.Load() {
 		n.stats.Dropped.Add(1)
 		return
 	}
-	if !n.acls.allow(fromPeer, packet) {
+	n.mu.RLock()
+	current, acl := n.peers[fromPeer], n.acls
+	n.mu.RUnlock()
+	if current == nil || current != conn || !acl.allow(fromPeer, packet) {
 		n.stats.ACLDenied.Add(1)
 		return
 	}
 	n.stats.RxPackets.Add(1)
 	n.stats.RxBytes.Add(int64(len(packet)))
-	buf := make([]byte, tunWriteHeadroom+len(packet))
-	copy(buf[tunWriteHeadroom:], packet)
-	if _, err := n.dev.Write([][]byte{buf}, tunWriteHeadroom); err != nil && !n.closed.Load() {
+	buf := make([]byte, tunHeadroom+len(packet))
+	copy(buf[tunHeadroom:], packet)
+	if _, err := n.dev.Write([][]byte{buf}, tunHeadroom); err != nil && !n.closed.Load() {
 		n.log.Warn("mesh tun write failed", "err", err)
 		n.stats.Dropped.Add(1)
 	}
@@ -248,24 +283,24 @@ func (n *Node) routeOutbound(packet []byte) {
 		n.stats.Dropped.Add(1)
 		return
 	}
+	n.mu.RLock()
 	peerID, ok := n.route.lookup(dst)
+	conn, acl := n.peers[peerID], n.acls
+	n.mu.RUnlock()
 	if !ok {
 		n.stats.Dropped.Add(1)
 		return
 	}
 	// Outbound ACLs evaluate the same rules from this device's side.
-	if !n.acls.allowSelf(n.spec.NetworkID, packet) {
+	if !acl.allowSelf(n.selfID, packet) {
 		n.stats.ACLDenied.Add(1)
 		return
 	}
-	n.mu.RLock()
-	e := n.peers[peerID]
-	n.mu.RUnlock()
-	if e == nil || e.conn == nil || !e.conn.Healthy() {
+	if conn == nil || !conn.Healthy() {
 		n.stats.Dropped.Add(1)
 		return
 	}
-	if err := e.conn.SendPacket(packet); err != nil {
+	if err := conn.SendPacket(packet); err != nil {
 		n.stats.Dropped.Add(1)
 		return
 	}
@@ -279,13 +314,10 @@ func (n *Node) Close() {
 		_ = n.dev.Close()
 	}
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	for id, e := range n.peers {
-		if e.conn != nil {
-			_ = e.conn.Close()
-		}
-		delete(n.peers, id)
-	}
+	old := n.peers
+	n.peers = nil
+	n.mu.Unlock()
+	closePeers(old)
 }
 
 // ---- routing ---------------------------------------------------------------
@@ -380,4 +412,19 @@ func TransportProto(packet []byte) (proto string, port int) {
 	return "", 0 // IPv6 extension headers: not parsed for ACL port rules
 }
 
-var _ = time.Now
+// nopLogger silently drops messages (tests).
+type nopLogger struct{}
+
+func (nopLogger) Info(string, ...any)  {}
+func (nopLogger) Warn(string, ...any)  {}
+func (nopLogger) Error(string, ...any) {}
+
+// isTunRetry reports transient TUN read conditions that should be retried.
+func isTunRetry(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "timed out") || strings.Contains(s, "i/o timeout") ||
+		strings.Contains(s, "no buffer space")
+}

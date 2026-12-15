@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,38 +20,33 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
+// A private-access grant and a mesh grant authorize different flows.
+// They must never overwrite or reuse each other's transports.
+type linkKey struct{ peerID, purpose, appID string }
+
 // peerManager owns every direct device-to-device path: negotiation with
 // the server, UDP hole punching, QUIC links, relay fallback and health
 // reporting. One manager serves both consumers (private access and the
 // mesh), sharing the authorization and transport machinery.
 type peerManager struct {
-	c       *Client
-	mu      sync.Mutex
-	links   map[string]*peerLink   // peerID → link
-	want    map[string]string      // peerID → purpose being established
-	allow   map[string]*allowEntry // grantID → provider-side allowlist entry
-	punchMu sync.Mutex             // one punch at a time (shared socket)
+	c     *Client
+	mu    sync.Mutex
+	links map[linkKey]*peerLink
+	want  map[linkKey]bool // negotiations in flight
 	// meshSink receives established links for the mesh engine.
 	meshSink func(peerID string, conn mesh.PeerConn)
 	stopped  atomic.Bool
 }
 
-// allowEntry authorizes inbound direct streams from one peer.
-type allowEntry struct {
-	peerID  string
-	appID   string
-	purpose string
-	expires time.Time
-}
-
 // peerLink is one live or pending path to a peer.
 type peerLink struct {
-	peerID  string
-	purpose string
-	mode    string // "direct" | "relay"
+	linkKey
+	expires time.Time // STCP grant lifetime for opening new streams
+	mode    string    // "direct" | "relay"
 	conn    *quic.Conn
 	relay   net.Conn // mesh relay stream (nil in direct mode)
 	relayID string
+	relayMu sync.Mutex // serializes data and keepalives through flow-control stalls
 
 	rttMs      atomic.Int64
 	bytesIn    atomic.Int64
@@ -58,7 +54,8 @@ type peerLink struct {
 	state      atomic.Value // string: "up" | "down" | "fallback"
 	failReason atomic.Value // string
 
-	cancel context.CancelFunc
+	closeOnce sync.Once
+	cancel    context.CancelFunc
 }
 
 func (l *peerLink) Path() string {
@@ -69,6 +66,9 @@ func (l *peerLink) Path() string {
 }
 
 func (l *peerLink) Healthy() bool {
+	if l.purpose == "stcp" && !time.Now().Before(l.expires) {
+		return false
+	}
 	if s, ok := l.state.Load().(string); ok {
 		return s == "up" || s == "fallback"
 	}
@@ -78,9 +78,8 @@ func (l *peerLink) Healthy() bool {
 func newPeerManager(c *Client) *peerManager {
 	return &peerManager{
 		c:     c,
-		links: map[string]*peerLink{},
-		want:  map[string]string{},
-		allow: map[string]*allowEntry{},
+		links: map[linkKey]*peerLink{},
+		want:  map[linkKey]bool{},
 	}
 }
 
@@ -144,133 +143,137 @@ func (m *peerManager) Reset() {
 func (m *peerManager) Shutdown() {
 	m.stopped.Store(true)
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	for id, l := range m.links {
+	links := m.links
+	m.links = map[linkKey]*peerLink{}
+	m.want = map[linkKey]bool{}
+	m.mu.Unlock()
+	for _, l := range links {
 		l.teardown()
-		delete(m.links, id)
 	}
-	m.allow = map[string]*allowEntry{}
-	m.want = map[string]string{}
 }
 
 func (l *peerLink) teardown() {
-	if l.cancel != nil {
-		l.cancel()
-	}
-	if l.conn != nil {
-		_ = l.conn.CloseWithError(0, "shutdown")
-	}
-	if l.relay != nil {
-		_ = l.relay.Close()
-	}
-	l.state.Store("down")
+	l.closeOnce.Do(func() {
+		l.state.Store("down")
+		if l.cancel != nil {
+			l.cancel()
+		}
+		if l.conn != nil {
+			_ = l.conn.CloseWithError(0, "shutdown")
+		}
+		if l.relay != nil {
+			_ = l.relay.Close()
+		}
+	})
 }
 
 // RequestLink ensures a path to the peer exists (negotiating with the
 // server when needed). It returns the live link or nil when none is up
 // yet; callers fall back to the relayed path.
 func (m *peerManager) RequestLink(ctx context.Context, peerID, purpose, appID string) *peerLink {
+	if ctx.Err() != nil {
+		return nil
+	}
+	key := linkKey{peerID, purpose, appID}
 	m.mu.Lock()
-	if l := m.links[peerID]; l != nil && l.Healthy() {
+	if l := m.links[key]; l != nil && l.Healthy() {
 		m.mu.Unlock()
 		return l
 	}
-	if m.want[peerID] == purpose {
+	if m.want[key] {
 		m.mu.Unlock() // negotiation already in flight
 		return nil
 	}
-	m.want[peerID] = purpose
+	m.want[key] = true
 	m.mu.Unlock()
 
 	sess := m.c.link.Load()
 	if sess == nil {
-		m.forgetWant(peerID)
+		m.forgetWant(key)
 		return nil
 	}
 	err := (*sess).Send(protocol.TypePeerNegotiate, &protocol.PeerNegotiate{
 		PeerID: peerID, Purpose: purpose, AppID: appID,
 	})
 	if err != nil {
-		m.forgetWant(peerID)
+		m.forgetWant(key)
 		return nil
 	}
 	return nil
 }
 
-func (m *peerManager) forgetWant(peerID string) {
+func (m *peerManager) forgetWant(key linkKey) {
 	m.mu.Lock()
-	delete(m.want, peerID)
+	delete(m.want, key)
 	m.mu.Unlock()
+}
+
+func grantKey(g *protocol.PeerGrant) linkKey {
+	return linkKey{g.PeerID, g.Purpose, g.AppID}
 }
 
 // HandleGrant processes a server grant: punch, relay or denial.
 func (m *peerManager) HandleGrant(ctx context.Context, sess transport.Link, g *protocol.PeerGrant) {
-	if g == nil {
+	if g == nil || ctx.Err() != nil || m.stopped.Load() {
 		return
 	}
-	// A healthy mesh link already serves this peer: ignore redundant
-	// grants ( renegotiations, the peer's self-heal) instead of re-running
-	// the punch dance — a fresh punch reuses the shared UDP socket and
-	// would kill a live direct QUIC link, dropping both sides back to
-	// relay mid-traffic.
-	if g.Purpose == "mesh" {
-		m.mu.Lock()
-		l := m.links[g.PeerID]
-		healthy := l != nil && l.purpose == "mesh" && l.Healthy()
-		m.mu.Unlock()
-		if healthy {
-			m.forgetWant(g.PeerID)
-			return
-		}
+	// A duplicate grant cannot extend the lifetime of a different path.
+	key := grantKey(g)
+	if (g.Purpose == "stcp" && g.AppID == "") ||
+		(g.Purpose == "mesh" && g.AppID != "") ||
+		(g.Purpose != "mesh" && g.Purpose != "stcp") ||
+		!time.Now().Before(time.Unix(g.ExpiresAt, 0)) {
+		m.forgetWant(key)
+		return
 	}
-	// Provider-side allowlist for inbound direct streams.
-	if g.Purpose == "stcp" && g.AppID != "" {
-		m.mu.Lock()
-		m.allow[g.GrantID] = &allowEntry{
-			peerID: g.PeerID, appID: g.AppID,
-			purpose: g.Purpose, expires: time.Unix(g.ExpiresAt, 0),
-		}
+	m.mu.Lock()
+	l := m.links[key]
+	if l != nil && l.Healthy() {
+		delete(m.want, key)
 		m.mu.Unlock()
+		return
 	}
+	m.mu.Unlock()
 
 	switch g.Mode {
 	case "deny":
 		m.c.log.Info("peer direct denied", "peer", g.PeerID, "reason", g.Reason)
-		m.forgetWant(g.PeerID)
+		m.forgetWant(grantKey(g))
 		return
 	case "relay":
 		m.startRelay(ctx, sess, g)
 		return
+	case "direct":
+		m.startDirect(ctx, sess, g)
 	default:
-		m.startDirect(ctx, g)
+		m.forgetWant(grantKey(g))
 	}
 }
 
 // startDirect punches and upgrades to QUIC.
-func (m *peerManager) startDirect(ctx context.Context, g *protocol.PeerGrant) {
+func (m *peerManager) startDirect(ctx context.Context, sess transport.Link, g *protocol.PeerGrant) {
 	if m.stopped.Load() {
 		return
 	}
 	peerKey := ed25519.PublicKey(g.PeerPubKey)
 	if len(peerKey) != 32 {
 		m.c.log.Warn("grant without peer key", "peer", g.PeerID)
-		m.forgetWant(g.PeerID)
+		m.forgetWant(grantKey(g))
 		return
 	}
-	m.punchMu.Lock()
+	// Socket lookup and handoff must both be serialized with probing.
+	m.c.path.use.Lock()
+	if ctx.Err() != nil || m.stopped.Load() {
+		m.c.path.use.Unlock()
+		return
+	}
 	sock, err := m.c.path.socket()
 	if err != nil {
-		m.punchMu.Unlock()
+		m.c.path.use.Unlock()
 		m.failWant(g, "socket: "+err.Error())
 		return
 	}
-	// The punch socket IS the probe socket: same mapping, so the peer
-	// aims at the port the server observed for us.
-	m.c.path.use.Lock()
-	defer m.c.path.use.Unlock()
-
 	targets := append([]string(nil), g.PeerCandidates...)
-	targets = append(targets, g.MyObserved...)
 	selfID := m.c.st.DeviceID
 	lctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	res, err := punch.Exchange(lctx, sock, selfID, m.c.ident.Priv, punch.Params{
@@ -282,24 +285,24 @@ func (m *peerManager) startDirect(ctx context.Context, g *protocol.PeerGrant) {
 	}, 10*time.Second)
 	cancel()
 	if err != nil {
-		m.punchMu.Unlock()
+		m.c.path.use.Unlock()
 		m.failWant(g, "punch: "+err.Error())
 		// Fall back to relayed operation immediately.
 		m.c.log.Info("direct punch failed; staying on relay", "peer", g.PeerID, "err", err)
-		if sess := m.c.link.Load(); sess != nil && g.Purpose == "mesh" {
-			m.startRelay(context.Background(), *sess, g)
+		if ctx.Err() == nil && g.Purpose == "mesh" {
+			m.startRelay(ctx, sess, g)
 		}
 		return
 	}
 	// Success: the QUIC connection now owns the socket; make the path
-	// agent create a fresh one for future probes/punches. The single
-	// deferred use.Unlock still releases the probe mutex on return.
+	// agent create a fresh one for future probes/punches.
 	m.c.path.adoptSocket()
-	m.punchMu.Unlock()
+	context.AfterFunc(res.Conn.Context(), func() { _ = sock.Close() })
+	m.c.path.use.Unlock()
 
 	l := &peerLink{
-		peerID:  g.PeerID,
-		purpose: g.Purpose,
+		linkKey: grantKey(g),
+		expires: time.Unix(g.ExpiresAt, 0),
 		mode:    "direct",
 		conn:    res.Conn,
 	}
@@ -307,20 +310,46 @@ func (m *peerManager) startDirect(ctx context.Context, g *protocol.PeerGrant) {
 	l.cancel = cancel2
 	l.state.Store("up")
 	l.rttMs.Store(res.Elapsed.Milliseconds())
-	m.mu.Lock()
-	m.links[g.PeerID] = l
-	delete(m.want, g.PeerID)
-	sink := m.meshSink
-	m.mu.Unlock()
+	if !m.installLink(sess, l) {
+		return
+	}
 	m.c.log.Info("direct link established", "peer", g.PeerID, "purpose", g.Purpose,
 		"remote", fmt.Sprint(res.RemoteUDP), "rtt_ms", l.rttMs.Load())
 
 	go m.drainDirect(lctx2, l)
-	// Provider side: inbound QUIC streams from this peer (stcp direct).
-	go m.acceptStreamsFrom(lctx2, l)
-	if sink != nil && g.Purpose == "mesh" {
-		sink(g.PeerID, &quicPeerConn{link: l})
+	if g.Purpose == "stcp" {
+		go m.acceptStreamsFrom(lctx2, l)
 	}
+}
+
+// installLink rejects late grants from a previous control session and
+// redundant negotiations that finished after a working path was installed.
+func (m *peerManager) installLink(sess transport.Link, l *peerLink) bool {
+	key := l.linkKey
+	m.mu.Lock()
+	current := m.c.link.Load()
+	if current == nil || *current != sess || m.stopped.Load() {
+		m.mu.Unlock()
+		l.teardown()
+		return false
+	}
+	delete(m.want, key)
+	old := m.links[key]
+	if !l.Healthy() || (old != nil && old.Healthy()) {
+		m.mu.Unlock()
+		l.teardown()
+		return false
+	}
+	m.links[key] = l
+	sink := m.meshSink
+	m.mu.Unlock()
+	if old != nil {
+		old.teardown()
+	}
+	if sink != nil && l.purpose == "mesh" {
+		sink(l.peerID, l)
+	}
+	return true
 }
 
 // drainDirect consumes datagrams (mesh packets and pings) from the link.
@@ -340,46 +369,41 @@ func (m *peerManager) drainDirect(ctx context.Context, l *peerLink) {
 			_ = l.conn.SendDatagram(append([]byte{0x02}, data[1:]...))
 		case 0x02: // pong
 			if len(data) >= 9 {
-				sent := time.Unix(0, int64(le64(data[1:9])))
+				sent := time.Unix(0, int64(binary.BigEndian.Uint64(data[1:9])))
 				l.rttMs.Store(time.Since(sent).Milliseconds())
 			}
 		default:
 			l.bytesIn.Add(int64(len(data)))
-			m.mu.Lock()
-			sink := m.meshSink
-			m.mu.Unlock()
-			if sink == nil {
-				continue
-			}
-			// Wrap: mesh sink expects a PeerConn per peer; deliver via the
-			// manager's mesh bridge.
-			if m.c.mesh != nil {
-				m.c.mesh.Inject(l.peerID, data)
+			if m.c.mesh != nil && l.purpose == "mesh" {
+				m.c.mesh.Inject(l.peerID, l, data)
 			}
 		}
 	}
 }
 
-func le64(b []byte) uint64 {
-	var v uint64
-	for i := 7; i >= 0; i-- {
-		v = v<<8 | uint64(b[i])
+// writeRelay serializes the entire datagram, including smux frame and
+// window splits. A single Write can yield halfway through to other writers.
+// Never append a new frame after a partial write.
+func (l *peerLink) writeRelay(packet []byte) error {
+	l.relayMu.Lock()
+	defer l.relayMu.Unlock()
+	if !l.Healthy() {
+		return io.ErrClosedPipe
 	}
-	return v
-}
-
-func be64(v uint64) []byte {
-	b := make([]byte, 8)
-	for i := 0; i < 8; i++ {
-		b[7-i] = byte(v >> (8 * i))
+	err := l.relay.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	if err == nil {
+		err = punch.WriteRelayDatagram(l.relay, packet)
 	}
-	return b
+	if err != nil {
+		l.teardown() // unblock drainRelay and let it request a fresh grant
+	}
+	return err
 }
 
 // startRelay opens the persistent relay stream (mesh purpose).
 func (m *peerManager) startRelay(ctx context.Context, sess transport.Link, g *protocol.PeerGrant) {
 	if g.Purpose != "mesh" || g.RelayID == "" {
-		m.forgetWant(g.PeerID)
+		m.forgetWant(grantKey(g))
 		return
 	}
 	stream, err := sess.OpenStream(&protocol.DataHeader{Peer: g.PeerID, RelayID: g.RelayID, Mesh: true})
@@ -388,8 +412,8 @@ func (m *peerManager) startRelay(ctx context.Context, sess transport.Link, g *pr
 		return
 	}
 	l := &peerLink{
-		peerID:  g.PeerID,
-		purpose: g.Purpose,
+		linkKey: grantKey(g),
+		expires: time.Unix(g.ExpiresAt, 0),
 		mode:    "relay",
 		relay:   stream,
 		relayID: g.RelayID,
@@ -397,16 +421,11 @@ func (m *peerManager) startRelay(ctx context.Context, sess transport.Link, g *pr
 	lctx, cancel := context.WithCancel(ctx)
 	l.cancel = cancel
 	l.state.Store("fallback")
-	m.mu.Lock()
-	m.links[g.PeerID] = l
-	delete(m.want, g.PeerID)
-	sink := m.meshSink
-	m.mu.Unlock()
+	if !m.installLink(sess, l) {
+		return
+	}
 	m.c.log.Info("peer relay stream attached", "peer", g.PeerID)
 	go m.drainRelay(lctx, l)
-	if sink != nil {
-		sink(g.PeerID, &relayPeerConn{link: l})
-	}
 }
 
 func (m *peerManager) drainRelay(ctx context.Context, l *peerLink) {
@@ -421,50 +440,58 @@ func (m *peerManager) drainRelay(ctx context.Context, l *peerLink) {
 		}
 		if pkt[0] == 0x01 {
 			l.bytesIn.Add(int64(len(pkt)))
-			_ = punch.WriteRelayDatagram(l.relay, append([]byte{0x02}, pkt[1:]...))
+			if err := l.writeRelay(append([]byte{0x02}, pkt[1:]...)); err != nil {
+				m.linkDown(l, "relay pong: "+err.Error())
+				return
+			}
 			continue
 		}
 		if pkt[0] == 0x02 {
 			if len(pkt) >= 9 {
-				sent := time.Unix(0, int64(le64(pkt[1:9])))
+				sent := time.Unix(0, int64(binary.BigEndian.Uint64(pkt[1:9])))
 				l.rttMs.Store(time.Since(sent).Milliseconds())
 			}
 			continue
 		}
 		l.bytesIn.Add(int64(len(pkt)))
 		if m.c.mesh != nil {
-			m.c.mesh.Inject(l.peerID, pkt)
+			m.c.mesh.Inject(l.peerID, l, pkt)
 		}
 	}
 }
 
 func (m *peerManager) linkDown(l *peerLink, reason string) {
+	key := l.linkKey
 	m.mu.Lock()
-	if cur := m.links[l.peerID]; cur == l {
-		delete(m.links, l.peerID)
+	current := m.links[key] == l
+	if current {
+		delete(m.links, key)
 	}
 	m.mu.Unlock()
 	l.teardown()
+	if !current {
+		return
+	}
 	l.failReason.Store(reason)
 	m.c.log.Info("peer link down", "peer", l.peerID, "reason", reason)
-	if m.c.mesh != nil {
-		m.c.mesh.PeerLinkDown(l.peerID)
+	if m.c.mesh != nil && l.purpose == "mesh" {
+		m.c.mesh.PeerLinkDown(l.peerID, l)
 		// Mesh links self-heal: re-request instead of staying dark until
 		// the next config push. RequestLink is a no-op while a healthy
 		// link exists.
-		if l.purpose == "mesh" && !m.stopped.Load() {
-			go func() {
-				time.Sleep(2 * time.Second)
-				if m.c.mesh.Active() {
+		sess := m.c.link.Load()
+		if sess != nil && !m.stopped.Load() {
+			time.AfterFunc(2*time.Second, func() {
+				if !m.stopped.Load() && m.c.link.Load() == sess && m.c.mesh.hasPeer(l.peerID) {
 					m.RequestLink(context.Background(), l.peerID, "mesh", "")
 				}
-			}()
+			})
 		}
 	}
 }
 
 func (m *peerManager) failWant(g *protocol.PeerGrant, reason string) {
-	m.forgetWant(g.PeerID)
+	m.forgetWant(grantKey(g))
 	m.c.log.Warn("peer link failed", "peer", g.PeerID, "reason", reason)
 }
 
@@ -484,11 +511,13 @@ func (m *peerManager) pingLoop(ctx context.Context) {
 			}
 			m.mu.Unlock()
 			for _, l := range links {
-				payload := append([]byte{0x01}, be64(uint64(time.Now().UnixNano()))...)
+				payload := binary.BigEndian.AppendUint64([]byte{0x01}, uint64(time.Now().UnixNano()))
 				if l.mode == "direct" && l.conn != nil {
 					_ = l.conn.SendDatagram(payload)
 				} else if l.relay != nil {
-					_ = punch.WriteRelayDatagram(l.relay, payload)
+					if err := l.writeRelay(payload); err != nil {
+						m.c.log.Debug("relay ping failed", "peer", l.peerID, "err", err)
+					}
 				}
 			}
 		}
@@ -518,11 +547,10 @@ func (q qstreamConn) Close() error {
 }
 
 // stcpDirectDial opens one stream to the provider over a direct link.
-// The returned conn is already authenticated by the grant allowlist on
-// the peer. ok=false means "no direct link; use the relayed path".
+// The provider authenticates each stream against the active grant.
 func (m *peerManager) stcpDirectDial(peerID, appID string) (net.Conn, bool) {
 	m.mu.Lock()
-	l := m.links[peerID]
+	l := m.links[linkKey{peerID, "stcp", appID}]
 	m.mu.Unlock()
 	if l == nil || l.conn == nil || !l.Healthy() {
 		return nil, false
@@ -543,22 +571,6 @@ func (m *peerManager) stcpDirectDial(peerID, appID string) (net.Conn, bool) {
 type stcpStreamHeader struct {
 	App    string `json:"app"`
 	Sender string `json:"sender"`
-}
-
-// serveDirectStreams accepts inbound QUIC streams from peers (we are the
-// provider for stcp apps).
-func (m *peerManager) serveDirectStreams(ctx context.Context) {
-	m.mu.Lock()
-	links := make([]*peerLink, 0)
-	for _, l := range m.links {
-		if l.mode == "direct" {
-			links = append(links, l)
-		}
-	}
-	m.mu.Unlock()
-	for _, l := range links {
-		go m.acceptStreamsFrom(ctx, l)
-	}
 }
 
 func (m *peerManager) acceptStreamsFrom(ctx context.Context, l *peerLink) {
@@ -584,7 +596,7 @@ func (m *peerManager) handleInboundStream(l *peerLink, qstream *quic.Stream) {
 		_ = qstream.Close()
 		return
 	}
-	if !m.authorizeInbound(l.peerID, h.App) {
+	if !m.authorizeInbound(l, h) {
 		m.c.log.Warn("inbound direct stream denied", "peer", l.peerID, "app", h.App)
 		_ = qstream.Close()
 		return
@@ -592,42 +604,34 @@ func (m *peerManager) handleInboundStream(l *peerLink, qstream *quic.Stream) {
 	m.c.serveSTCPDirect(h.App, qstreamConn{Stream: qstream, l: l})
 }
 
-// authorizeInbound checks the provider-side allowlist.
-func (m *peerManager) authorizeInbound(peerID, appID string) bool {
+// authorizeInbound binds the stream to the current, unexpired grant for
+// this exact app and peer. The peer identity was pinned during TLS.
+func (m *peerManager) authorizeInbound(l *peerLink, h stcpStreamHeader) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := time.Now()
-	for _, a := range m.allow {
-		if a.peerID == peerID && a.appID == appID && now.Before(a.expires) {
-			return true
-		}
+	return l.purpose == "stcp" && l.appID != "" && h.App == l.appID &&
+		h.Sender == l.peerID && m.links[l.linkKey] == l && l.Healthy()
+}
+
+// SendPacket keeps a single transport identity from installation through
+// teardown, so stale callbacks cannot remove its replacement.
+func (l *peerLink) SendPacket(packet []byte) error {
+	var err error
+	if l.mode == "direct" {
+		err = l.conn.SendDatagram(packet)
+	} else {
+		err = l.writeRelay(packet)
 	}
-	return false
+	if err == nil {
+		l.bytesOut.Add(int64(len(packet)))
+	}
+	return err
 }
 
-// ---- mesh PeerConn implementations ------------------------------------------
-
-// quicPeerConn carries mesh packets over a direct QUIC link.
-type quicPeerConn struct{ link *peerLink }
-
-func (c *quicPeerConn) SendPacket(packet []byte) error {
-	c.link.bytesOut.Add(int64(len(packet)))
-	return c.link.conn.SendDatagram(packet)
+func (l *peerLink) Close() error {
+	l.teardown()
+	return nil
 }
-func (c *quicPeerConn) Healthy() bool { return c.link.Healthy() }
-func (c *quicPeerConn) Path() string  { return "direct" }
-func (c *quicPeerConn) Close() error  { return c.link.conn.CloseWithError(0, "mesh close") }
-
-// relayPeerConn carries mesh packets over the server relay stream.
-type relayPeerConn struct{ link *peerLink }
-
-func (c *relayPeerConn) SendPacket(packet []byte) error {
-	c.link.bytesOut.Add(int64(len(packet)))
-	return punch.WriteRelayDatagram(c.link.relay, packet)
-}
-func (c *relayPeerConn) Healthy() bool { return c.link.Healthy() }
-func (c *relayPeerConn) Path() string  { return "relay" }
-func (c *relayPeerConn) Close() error  { return c.link.relay.Close() }
 
 func dedupe(in []string) []string {
 	seen := map[string]bool{}
@@ -644,9 +648,4 @@ func dedupe(in []string) []string {
 
 var errNoDirect = errors.New("no direct link")
 
-// ensure interfaces satisfy expectations at compile time
-var (
-	_ mesh.PeerConn = (*quicPeerConn)(nil)
-	_ mesh.PeerConn = (*relayPeerConn)(nil)
-	_ io.Closer     = (*relayPeerConn)(nil)
-)
+var _ mesh.PeerConn = (*peerLink)(nil)

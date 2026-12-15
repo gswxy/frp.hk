@@ -1,37 +1,21 @@
+//go:build !linux
+
+// Non-Linux address configuration runs privileged system utilities. Only
+// pass parsed network addresses and the OS-provided TUN name as arguments.
 package mesh
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
-// nopLogger silently drops messages (tests).
-type nopLogger struct{}
-
-func (nopLogger) Info(string, ...any)  {}
-func (nopLogger) Warn(string, ...any)  {}
-func (nopLogger) Error(string, ...any) {}
-
-// isTunRetry reports transient TUN read conditions that should be retried.
-func isTunRetry(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := err.Error()
-	return strings.Contains(s, "timed out") || strings.Contains(s, "i/o timeout") ||
-		strings.Contains(s, "no buffer space")
-}
-
-// InterfaceAddress assigns the virtual IP to the mesh TUN interface and
-// brings it up. Linux configures in-process over netlink so an
-// unprivileged client holding CAP_NET_ADMIN (setcap) works — exec'd
-// helpers do not inherit file capabilities. Other platforms use the
-// standard configuration tool and expect to run privileged
-// (root/administrator/service).
+// InterfaceAddress assigns the virtual IP and brings up the mesh interface.
 func InterfaceAddress(name, cidr string, mtu int) error {
 	if name == "" {
 		return errors.New("mesh: empty interface name")
@@ -43,16 +27,6 @@ func InterfaceAddress(name, cidr string, mtu int) error {
 	}
 	bits, _ := ipnet.Mask.Size()
 	switch runtime.GOOS {
-	case "linux":
-		if err := linuxAddrLink(name, ip, bits, mtu); err != nil {
-			return err
-		}
-		// Kernel offloads must be off for a plain-packet data plane (see
-		// DisableOffloads). Best effort: older kernels may refuse.
-		if err := DisableOffloads(name); err != nil {
-			return fmt.Errorf("mesh: %w", err)
-		}
-		return nil
 	case "darwin":
 		// macOS utun interfaces take their address as a /32 peer route form.
 		return runAll(
@@ -91,17 +65,19 @@ func InterfaceAddress(name, cidr string, mtu int) error {
 // AddRoute installs one routed subnet toward the mesh interface. Used for
 // gateway-mode subnets the local operator opted into.
 func AddRoute(name, subnet string) error {
-	_, _, err := net.ParseCIDR(subnet)
+	_, network, err := net.ParseCIDR(subnet)
 	if err != nil {
 		return fmt.Errorf("mesh: bad route %q: %w", subnet, err)
 	}
 	switch runtime.GOOS {
-	case "linux":
-		return linuxRouteAdd(name, subnet)
 	case "darwin":
 		return run("route", "-n", "add", "-net", subnet, "-interface", name)
 	case "windows":
-		return run("route", "ADD", subnet, "MASK", "255.255.255.0", "0.0.0.0", "METRIC", "5", "IF", "1") // best effort; refined per release testing
+		family := "ipv4"
+		if network.IP.To4() == nil {
+			family = "ipv6"
+		}
+		return run("netsh", "interface", family, "add", "route", "prefix="+network.String(), "interface="+name, "store=active")
 	case "freebsd", "openbsd":
 		return run("route", "add", "-net", subnet, "-interface", name)
 	default:
@@ -119,7 +95,9 @@ func runAll(cmds ...[]string) error {
 }
 
 func run(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("mesh: %s %s: %v: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))

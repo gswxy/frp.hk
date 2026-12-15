@@ -23,14 +23,14 @@ type MeshManager struct {
 
 // meshState is the persisted shape (settings key "mesh.state").
 type meshState struct {
-	Enabled  bool             `json:"enabled"`
-	NetworkID string          `json:"network_id"`
-	CIDR     string           `json:"cidr"` // default 100.78.0.0/16
-	MTU      int              `json:"mtu"`
-	RelayOnly bool            `json:"relay_only"`
-	Assign   map[string]string `json:"assign"` // deviceID → virtual IP
-	Routes   map[string][]string `json:"routes"` // deviceID → advertised subnets
-	ACLs     []config.MeshACLRule `json:"acls"`
+	Enabled   bool                 `json:"enabled"`
+	NetworkID string               `json:"network_id"`
+	CIDR      string               `json:"cidr"` // default 100.78.0.0/16
+	MTU       int                  `json:"mtu"`
+	RelayOnly bool                 `json:"relay_only"`
+	Assign    map[string]string    `json:"assign"` // deviceID → virtual IP
+	Routes    map[string][]string  `json:"routes"` // deviceID → advertised subnets
+	ACLs      []config.MeshACLRule `json:"acls"`
 }
 
 // defaultMeshCIDR sits inside the RFC 6598 carrier-grade NAT range, which
@@ -81,13 +81,13 @@ func (m *MeshManager) save(st *meshState) error {
 
 // MeshView is the console/API projection of the mesh state.
 type MeshView struct {
-	Enabled   bool                   `json:"enabled"`
-	NetworkID string                 `json:"network_id"`
-	CIDR      string                 `json:"cidr"`
-	MTU       int                    `json:"mtu"`
-	RelayOnly bool                   `json:"relay_only"`
-	Members   []MeshMemberView       `json:"members"`
-	ACLs      []config.MeshACLRule   `json:"acls"`
+	Enabled   bool                 `json:"enabled"`
+	NetworkID string               `json:"network_id"`
+	CIDR      string               `json:"cidr"`
+	MTU       int                  `json:"mtu"`
+	RelayOnly bool                 `json:"relay_only"`
+	Members   []MeshMemberView     `json:"members"`
+	ACLs      []config.MeshACLRule `json:"acls"`
 }
 
 // MeshMemberView is one member device.
@@ -139,6 +139,18 @@ func (m *MeshManager) runtime() *meshRuntime {
 	return &meshRuntime{view: m.Snapshot()}
 }
 
+// pairPolicy reads both memberships and the relay policy from the same
+// snapshot, without loading device details or running a console query.
+func (m *MeshManager) pairPolicy(a, b string) (allowed, relayOnly bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, err := m.load()
+	if err != nil || !st.Enabled || a == b {
+		return false, false
+	}
+	return st.Assign[a] != "" && st.Assign[b] != "", st.RelayOnly
+}
+
 // HasDevice reports membership.
 func (m *MeshManager) HasDevice(deviceID string) bool {
 	v := m.Snapshot()
@@ -172,6 +184,9 @@ func (m *MeshManager) SetEnabled(enabled bool) error {
 	m.mu.Unlock()
 	if err != nil {
 		return err
+	}
+	if !enabled && m.srv.peers != nil {
+		m.srv.peers.removeMeshLinks("")
 	}
 	return m.pushMembers()
 }
@@ -283,6 +298,10 @@ func (m *MeshManager) Leave(deviceID string) error {
 		m.mu.Unlock()
 		return err
 	}
+	if _, member := st.Assign[deviceID]; !member {
+		m.mu.Unlock()
+		return nil
+	}
 	delete(st.Assign, deviceID)
 	delete(st.Routes, deviceID)
 	err = m.save(st)
@@ -290,7 +309,12 @@ func (m *MeshManager) Leave(deviceID string) error {
 	if err != nil {
 		return err
 	}
-	return m.pushMembers()
+	if m.srv.peers != nil {
+		m.srv.peers.removeMeshLinks(deviceID)
+	}
+	// The former member must also receive a document without a mesh.
+	_, leaveErr := m.srv.PushConfig(deviceID)
+	return errors.Join(leaveErr, m.pushMembers())
 }
 
 // SetRoutes updates the subnets a member advertises (gateway mode).
@@ -303,6 +327,11 @@ func (m *MeshManager) SetRoutes(deviceID string, subnets []string) error {
 		if err != nil {
 			return fmt.Errorf("mesh: invalid subnet %q: %w", s, err)
 		}
+		for _, claimed := range parsed {
+			if netEqualOrOverlap(n, claimed) {
+				return errors.New("mesh: overlapping subnets in one advertisement")
+			}
+		}
 		parsed = append(parsed, n)
 	}
 	m.mu.Lock()
@@ -310,6 +339,10 @@ func (m *MeshManager) SetRoutes(deviceID string, subnets []string) error {
 	if err != nil {
 		m.mu.Unlock()
 		return err
+	}
+	if _, member := st.Assign[deviceID]; !member {
+		m.mu.Unlock()
+		return errors.New("mesh: only members can advertise routes")
 	}
 	// The virtual network itself is never routable as a LAN prefix.
 	if _, virtual, cerr := net.ParseCIDR(st.CIDR); cerr == nil && virtual != nil {

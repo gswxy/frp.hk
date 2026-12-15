@@ -24,15 +24,16 @@ type PeerHub struct {
 	mu     sync.Mutex
 	relays map[string]*relayBridge // RelayID → bridge state
 	pairs  map[string]*relayBridge // device-pair key → live bridge (newest wins)
-	grants map[string]*activeGrant // GrantID → grant (observability + expiry)
+	grants map[string]*activeGrant // RelayID → authorized pairing
 }
 
 // activeGrant is one live coordination decision.
 type activeGrant struct {
 	a, b    string // device ids
 	purpose string
-	appID   string
+	mode    string
 	expires time.Time
+	used    bool
 }
 
 // relayBridge matches the two device-side streams of one relayed path.
@@ -42,7 +43,7 @@ type relayBridge struct {
 	firstDev  string
 	second    net.Conn // set when paired; both closed on supersede
 	secondDev string
-	created   time.Time
+	timer     *time.Timer
 }
 
 // close tears a bridge down (superseded by a newer path).
@@ -83,6 +84,7 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 			GrantID:   "g-" + util.RandomID(8),
 			PeerID:    req.PeerID,
 			Purpose:   req.Purpose,
+			AppID:     req.AppID,
 			Mode:      "deny",
 			Reason:    reason,
 			ExpiresAt: time.Now().Add(grantTTL).Unix(),
@@ -101,6 +103,7 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 
 	// Authorization is purpose-specific and mirrors the relayed path's
 	// checks: direct links must not become a policy bypass.
+	relayOnly := h.srv.cfg.Server.RelayOnly
 	switch req.Purpose {
 	case "stcp":
 		if !h.authorizeSTCP(ds, req) {
@@ -108,7 +111,9 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 			return
 		}
 	case "mesh":
-		if !h.authorizeMesh(ds, req.PeerID) {
+		allowed, meshRelay := h.srv.meshMgr.pairPolicy(ds.deviceID, req.PeerID)
+		relayOnly = relayOnly || meshRelay
+		if !allowed {
 			deny("mesh disabled or peer not in network")
 			return
 		}
@@ -127,15 +132,11 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 	reason := ""
 	selfReport := h.srv.paths.Get(ds.deviceID)
 	peerReport := h.srv.paths.Get(req.PeerID)
-	if h.srv.cfg.Server.RelayOnly {
-		mode, reason = "relay", "server policy: relay only"
-	} else if !h.canPunch(selfReport) || !h.canPunch(peerReport) {
+	if relayOnly {
+		mode, reason = "relay", "relay only"
+	} else if !h.canPunch(ds.deviceID, selfReport) || !h.canPunch(req.PeerID, peerReport) {
 		mode, reason = "relay", "one side has no usable UDP endpoint"
 	}
-
-	h.mu.Lock()
-	h.grants[grantID] = &activeGrant{a: ds.deviceID, b: req.PeerID, purpose: req.Purpose, appID: req.AppID, expires: expires}
-	h.mu.Unlock()
 
 	selfKey := h.devicePubKey(ds.deviceID)
 	peerKey := h.devicePubKey(req.PeerID)
@@ -144,12 +145,39 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 		return
 	}
 
+	// Both members may request the same mesh link on a config push.
+	// Send one grant to both to prevent crossed pairs of half-streams.
+	h.mu.Lock()
+	now := time.Now()
+	for id, g := range h.grants {
+		if !now.Before(g.expires) {
+			delete(h.grants, id)
+			continue
+		}
+		if req.Purpose == "mesh" && g.purpose == "mesh" && !g.used && g.mode == mode &&
+			g.a == req.PeerID && g.b == ds.deviceID && g.expires.Sub(now) > grantTTL-time.Second {
+			h.mu.Unlock()
+			return
+		}
+	}
+	if len(h.grants) >= 4096 {
+		h.mu.Unlock()
+		deny("peer grant table full")
+		return
+	}
+	h.grants[relayID] = &activeGrant{a: ds.deviceID, b: req.PeerID, purpose: req.Purpose, mode: mode, expires: expires}
+	h.mu.Unlock()
+
 	// Candidate lists combine the OTHER device's server-observed public
 	// mapping(s) and its local interface addresses. The observed address
 	// is the piece that actually crosses NATs: interfaces behind NAT or
 	// on cloud EIPs never show the reachable address locally.
-	peerTargets := append(h.candidatesOf(peerReport), h.observedOf(req.PeerID)...)
-	selfTargets := append(h.candidatesOf(selfReport), h.observedOf(ds.deviceID)...)
+	var peerTargets, selfTargets, peerObserved, selfObserved []string
+	if mode == "direct" {
+		peerObserved, selfObserved = h.observedOf(req.PeerID), h.observedOf(ds.deviceID)
+		peerTargets = append(h.candidatesOf(peerReport), peerObserved...)
+		selfTargets = append(h.candidatesOf(selfReport), selfObserved...)
+	}
 
 	// Initiator grant → the requester.
 	h.sendGrant(ds, &protocol.PeerGrant{
@@ -161,7 +189,7 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 		Reason:         reason,
 		PeerPubKey:     peerKey,
 		PeerCandidates: peerTargets,
-		MyObserved:     h.observedOf(ds.deviceID),
+		MyObserved:     selfObserved,
 		RelayID:        relayID,
 		ExpiresAt:      expires.Unix(),
 	})
@@ -176,7 +204,7 @@ func (h *PeerHub) HandleNegotiate(ds *deviceSession, f *protocol.Frame) {
 		Reason:         reason,
 		PeerPubKey:     selfKey,
 		PeerCandidates: selfTargets,
-		MyObserved:     h.observedOf(req.PeerID),
+		MyObserved:     peerObserved,
 		RelayID:        relayID,
 		ExpiresAt:      expires.Unix(),
 	})
@@ -213,7 +241,8 @@ func (h *PeerHub) authorizeSTCP(ds *deviceSession, req protocol.PeerNegotiate) b
 		if err != nil || app.Kind != config.KindSTCP || !app.Enabled || appSpec(app).Validate() != nil {
 			continue
 		}
-		if app.DeviceID != req.PeerID {
+		if app.DeviceID != req.PeerID || v.TargetDeviceID != app.DeviceID ||
+			v.SecretHash == "" || v.SecretHash != app.SecretHash {
 			continue
 		}
 		return true
@@ -221,27 +250,16 @@ func (h *PeerHub) authorizeSTCP(ds *deviceSession, req protocol.PeerNegotiate) b
 	return false
 }
 
-// authorizeMesh checks both devices are in the enabled mesh network.
-func (h *PeerHub) authorizeMesh(ds *deviceSession, peerID string) bool {
-	if !h.srv.meshMgr.Enabled() {
-		return false
-	}
-	if !h.srv.meshMgr.HasDevice(ds.deviceID) || !h.srv.meshMgr.HasDevice(peerID) {
-		return false
-	}
-	return true
-}
-
 // canPunch decides whether a device has any usable UDP surface: either a
 // server-observed mapping or a public address of its own.
-func (h *PeerHub) canPunch(rep *protocol.PathReport) bool {
+func (h *PeerHub) canPunch(deviceID string, rep *protocol.PathReport) bool {
 	if rep == nil {
 		return false
 	}
 	if rep.PublicV4 != "" || rep.PublicV6 != "" {
 		return true
 	}
-	if _, ok := h.srv.udp.Observed(""); ok {
+	if _, ok := h.srv.udp.Observed(deviceID); ok {
 		return true
 	}
 	return false
@@ -251,7 +269,7 @@ func (h *PeerHub) candidatesOf(rep *protocol.PathReport) []string {
 	if rep == nil {
 		return nil
 	}
-	return rep.Candidates
+	return append([]string(nil), rep.Candidates...)
 }
 
 func (h *PeerHub) observedOf(deviceID string) []string {
@@ -275,43 +293,45 @@ func (h *PeerHub) observedOf(deviceID string) []string {
 // The first stream parks; the second pipes them together.
 func (h *PeerHub) AttachRelay(deviceID string, relayID string, stream net.Conn) {
 	h.mu.Lock()
-	br := h.relays[relayID]
-	if br == nil {
-		if len(h.relays) > 4096 {
-			h.mu.Unlock()
-			_ = stream.Close()
-			h.log.Warn("relay table full; refusing stream")
-			return
-		}
-		h.relays[relayID] = &relayBridge{relayID: relayID, first: stream, firstDev: deviceID, created: time.Now()}
+	g := h.grants[relayID]
+	if g == nil || g.used || g.purpose != "mesh" || !time.Now().Before(g.expires) ||
+		(deviceID != g.a && deviceID != g.b) {
 		h.mu.Unlock()
-		go h.expireRelay(relayID)
-		return
-	}
-	delete(h.relays, relayID)
-
-	if br.firstDev == deviceID {
-		h.mu.Unlock()
-		// Both streams from the same device: refuse rather than loop.
-		_ = br.first.Close()
 		_ = stream.Close()
 		return
 	}
+	br := h.relays[relayID]
+	if br == nil {
+		br = &relayBridge{relayID: relayID, first: stream, firstDev: deviceID}
+		h.relays[relayID] = br
+		br.timer = time.AfterFunc(30*time.Second, func() { h.expireRelay(br) })
+		h.mu.Unlock()
+		return
+	}
+	if br.firstDev == deviceID {
+		h.mu.Unlock()
+		// A duplicate attachment must not cancel the legitimate half.
+		_ = stream.Close()
+		return
+	}
+	br.timer.Stop()
+	delete(h.relays, relayID)
+	g.used = true
 
 	// Renegotiations (link churn, re-applied configs) create fresh relay
 	// IDs; a live bridge for the same device pair is superseded so
 	// exactly one path carries traffic and stale half-open bridges
 	// cannot loop or leak.
 	pairKey := pairKey(br.firstDev, deviceID)
-	if old := h.pairs[pairKey]; old != nil && old != br {
-		delete(h.pairs, pairKey)
-		old.close()
-		h.log.Info("peer relay superseded", "old", old.relayID, "new", relayID, "devices", br.firstDev+"/"+deviceID)
-	}
+	old := h.pairs[pairKey]
 	br.second = stream
 	br.secondDev = deviceID
 	h.pairs[pairKey] = br
 	h.mu.Unlock()
+	if old != nil {
+		old.close()
+		h.log.Info("peer relay superseded", "old", old.relayID, "new", relayID, "devices", br.firstDev+"/"+deviceID)
+	}
 
 	h.log.Info("peer relay bridged", "relay", relayID, "devices", br.firstDev+"/"+deviceID)
 	var ab, ba atomic.Int64
@@ -353,36 +373,50 @@ func (h *PeerHub) bridgeEnded(br *relayBridge) {
 }
 
 // expireRelay drops an unmatched half-bridge after a grace period.
-func (h *PeerHub) expireRelay(relayID string) {
-	time.Sleep(30 * time.Second)
+func (h *PeerHub) expireRelay(br *relayBridge) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if br := h.relays[relayID]; br != nil {
-		delete(h.relays, relayID)
-		_ = br.first.Close()
+	if h.relays[br.relayID] != br {
+		h.mu.Unlock()
+		return
 	}
+	delete(h.relays, br.relayID)
+	delete(h.grants, br.relayID)
+	h.mu.Unlock()
+	br.close()
 }
 
-// DeviceOffline cleans grants and parked relays of a device.
-func (h *PeerHub) DeviceOffline(deviceID string) {
+// DeviceOffline cleans up both active and parked paths for a device.
+func (h *PeerHub) DeviceOffline(deviceID string) { h.removeLinks(deviceID, false) }
+
+// removeMeshLinks revokes outstanding grants on leave or disable. An empty
+// device ID removes the entire mesh without affecting private access.
+func (h *PeerHub) removeMeshLinks(deviceID string) { h.removeLinks(deviceID, true) }
+
+func (h *PeerHub) removeLinks(deviceID string, meshOnly bool) {
+	var closing []*relayBridge
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	for id, g := range h.grants {
-		if g.a == deviceID || g.b == deviceID {
-			delete(h.grants, id)
+		if meshOnly && g.purpose != "mesh" {
+			continue
 		}
-	}
-	for id, br := range h.relays {
-		if br.firstDev == deviceID {
-			delete(h.relays, id)
-			_ = br.first.Close()
+		if deviceID == "" || g.a == deviceID || g.b == deviceID {
+			delete(h.grants, id)
+			if br := h.relays[id]; br != nil {
+				delete(h.relays, id)
+				br.timer.Stop()
+				closing = append(closing, br)
+			}
 		}
 	}
 	for key, br := range h.pairs {
-		if br.firstDev == deviceID || br.secondDev == deviceID {
+		if deviceID == "" || br.firstDev == deviceID || br.secondDev == deviceID {
 			delete(h.pairs, key)
-			br.close()
+			closing = append(closing, br)
 		}
+	}
+	h.mu.Unlock()
+	for _, br := range closing {
+		br.close()
 	}
 }
 

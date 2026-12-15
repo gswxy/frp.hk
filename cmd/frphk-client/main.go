@@ -118,6 +118,17 @@ func cmdRun(log *slog.Logger, args []string) error {
 	return runClient(log, cfgPath)
 }
 
+func clientLogger(fallback *slog.Logger, configured string) (*slog.Logger, error) {
+	if configured == "" {
+		return fallback, nil
+	}
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(configured)); err != nil {
+		return nil, fmt.Errorf("client: log_level: %w", err)
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})), nil
+}
+
 // runClient loads configuration and serves until interrupted.
 func runClient(log *slog.Logger, cfgPath string) error {
 	if cfgPath == "" {
@@ -133,6 +144,10 @@ func runClient(log *slog.Logger, cfgPath string) error {
 		}
 	}
 	cfg, err := client.LoadClientConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	log, err = clientLogger(log, cfg.LogLevel)
 	if err != nil {
 		return err
 	}

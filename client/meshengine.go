@@ -23,7 +23,6 @@ type meshEngine struct {
 	mu   sync.Mutex
 	node *mesh.Node
 	stop chan struct{}
-	once sync.Once
 }
 
 func newMeshEngine(c *Client) *meshEngine { return &meshEngine{c: c} }
@@ -44,7 +43,7 @@ func (e *meshEngine) Apply(spec *config.MeshSpec) error {
 		var node *mesh.Node
 		err := error(nil)
 		for attempt := 0; ; attempt++ {
-			node, err = mesh.New(spec, e.c.log)
+			node, err = mesh.New(spec, e.c.st.DeviceID, e.c.log)
 			if err == nil {
 				break
 			}
@@ -64,9 +63,10 @@ func (e *meshEngine) Apply(spec *config.MeshSpec) error {
 			return fmt.Errorf("mesh engine: address: %w", err)
 		}
 		e.node = node
-		e.stop = make(chan struct{})
+		stop := make(chan struct{})
+		e.stop = stop
 		go func() {
-			if err := node.Run(e.stop); err != nil {
+			if err := node.Run(stop); err != nil {
 				e.c.log.Error("mesh node stopped", "err", err)
 			}
 		}()
@@ -83,22 +83,22 @@ func (e *meshEngine) Apply(spec *config.MeshSpec) error {
 }
 
 // Inject hands an inbound packet from a peer to the TUN device.
-func (e *meshEngine) Inject(peerID string, packet []byte) {
+func (e *meshEngine) Inject(peerID string, conn mesh.PeerConn, packet []byte) {
 	e.mu.Lock()
 	node := e.node
 	e.mu.Unlock()
 	if node != nil {
-		node.Inject(peerID, packet)
+		node.Inject(peerID, conn, packet)
 	}
 }
 
 // PeerLinkDown drops a dead link from the node's transport table.
-func (e *meshEngine) PeerLinkDown(peerID string) {
+func (e *meshEngine) PeerLinkDown(peerID string, conn mesh.PeerConn) {
 	e.mu.Lock()
 	node := e.node
 	e.mu.Unlock()
 	if node != nil {
-		node.PeerLinkDown(peerID)
+		node.PeerLinkDown(peerID, conn)
 	}
 }
 
@@ -109,7 +109,15 @@ func (e *meshEngine) SetPeerConn(peerID string, conn mesh.PeerConn) {
 	e.mu.Unlock()
 	if node != nil {
 		node.SetPeerConn(peerID, conn)
+	} else {
+		_ = conn.Close()
 	}
+}
+
+func (e *meshEngine) hasPeer(peerID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.node != nil && e.node.HasPeer(peerID)
 }
 
 // Stats returns live mesh counters.
@@ -145,7 +153,7 @@ func (e *meshEngine) stopLocked() {
 	if e.node == nil {
 		return
 	}
-	e.once.Do(func() { close(e.stop) })
+	close(e.stop)
 	e.node.Close()
 	e.node = nil
 	e.c.log.Info("mesh network left")
@@ -157,7 +165,7 @@ func (c *Client) serveSTCPDirect(appID string, stream net.Conn) {
 	c.mu.Lock()
 	rt := c.active[appID]
 	c.mu.Unlock()
-	if rt == nil {
+	if rt == nil || rt.spec.Kind != config.KindSTCP {
 		_ = stream.Close()
 		return
 	}

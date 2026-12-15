@@ -25,6 +25,19 @@ const (
 	rtaOif     = 4
 )
 
+// InterfaceAddress configures the TUN in-process. A helper binary would
+// lose the device client's CAP_NET_ADMIN file capability on exec.
+func InterfaceAddress(name, cidr string, mtu int) error {
+	ip, network, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return fmt.Errorf("mesh: bad cidr %q: %w", cidr, err)
+	}
+	if err := linuxAddrLink(name, ip, prefixLen(network), mtu); err != nil {
+		return err
+	}
+	return DisableOffloads(name)
+}
+
 // linuxAddrLink assigns the address, sets the MTU and brings the
 // interface up in one pass.
 func linuxAddrLink(name string, ip net.IP, prefixlen, mtu int) error {
@@ -67,7 +80,7 @@ func linuxAddrLink(name string, ip net.IP, prefixlen, mtu int) error {
 	}
 	linkBody = append(linkBody, (*[syscall.SizeofIfInfomsg]byte)(unsafe.Pointer(&ifim))[:]...)
 	var mtuBuf [4]byte
-	binary.LittleEndian.PutUint32(mtuBuf[:], uint32(mtu))
+	binary.NativeEndian.PutUint32(mtuBuf[:], uint32(mtu))
 	linkBody = appendAttr(linkBody, iflaMTU, mtuBuf[:])
 	if err := c.send(syscall.RTM_NEWLINK, syscall.NLM_F_ACK, linkBody); err != nil {
 		return fmt.Errorf("mesh: netlink link: %w", err)
@@ -83,8 +96,8 @@ func linuxAddrLink(name string, ip net.IP, prefixlen, mtu int) error {
 	return nil
 }
 
-// linuxRouteAdd installs one subnet route toward the interface.
-func linuxRouteAdd(name, subnet string) error {
+// AddRoute installs a subnet route using the current process capabilities.
+func AddRoute(name, subnet string) error {
 	_, ipnet, err := net.ParseCIDR(subnet)
 	if err != nil {
 		return fmt.Errorf("mesh: bad route %q: %w", subnet, err)
@@ -116,7 +129,7 @@ func linuxRouteAdd(name, subnet string) error {
 	}
 	body := (*[syscall.SizeofRtMsg]byte)(unsafe.Pointer(&rtm))[:]
 	var oif [4]byte
-	binary.LittleEndian.PutUint32(oif[:], uint32(iface.Index))
+	binary.NativeEndian.PutUint32(oif[:], uint32(iface.Index))
 	body = appendAttr(body, rtaDst, dst)
 	body = appendAttr(body, rtaOif, oif[:])
 	if err := c.send(syscall.RTM_NEWROUTE, syscall.NLM_F_ACK|syscall.NLM_F_CREATE|syscall.NLM_F_EXCL, body); err != nil {
@@ -191,8 +204,8 @@ func (c *nlConn) recvAck(msgType uint16) error {
 
 func appendAttr(b []byte, attrType uint16, data []byte) []byte {
 	var hdr [4]byte
-	binary.LittleEndian.PutUint16(hdr[0:2], uint16(4+len(data)))
-	binary.LittleEndian.PutUint16(hdr[2:4], attrType)
+	binary.NativeEndian.PutUint16(hdr[0:2], uint16(4+len(data)))
+	binary.NativeEndian.PutUint16(hdr[2:4], attrType)
 	b = append(b, hdr[:]...)
 	b = append(b, data...)
 	for len(b)%4 != 0 {

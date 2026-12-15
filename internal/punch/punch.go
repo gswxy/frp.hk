@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"sync"
@@ -129,18 +130,21 @@ type Result struct {
 // accepts. The socket must be the same one used for NAT probing so the
 // server-observed mapping stays valid.
 func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed25519.PrivateKey, p Params, timeout time.Duration) (*Result, error) {
+	if len(p.PeerKey) != ed25519.PublicKeySize || len(priv) != ed25519.PrivateKeySize {
+		return nil, errors.New("punch: invalid device key")
+	}
 	if timeout <= 0 {
 		timeout = 8 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	// The socket passes through three phases: discovery writes, punch
-	// receives, then QUIC owns it exclusively. The stop channel hands
-	// reads over without the receive loop stealing QUIC handshake
-	// packets.
-	stopRx := make(chan struct{})
-	rxStopped := make(chan struct{})
+	// receives, then QUIC owns it exclusively. Wait for both workers
+	// before handing ownership over to the QUIC listener or dialer.
+	var workers sync.WaitGroup
+	workers.Add(2)
 
 	var writeMu sync.Mutex
 	send := func(t byte) {
@@ -160,14 +164,13 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 
 	// Discovery cadence: fast at first, slowing down; total under timeout.
 	go func() {
+		defer workers.Done()
 		interval := 250 * time.Millisecond
 		t := time.NewTimer(0)
 		defer t.Stop()
 		for {
 			select {
 			case <-ctx.Done():
-				return
-			case <-stopRx:
 				return
 			case <-t.C:
 				send(pktPunch)
@@ -184,16 +187,14 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 	peerCh := make(chan *net.UDPAddr, 1) // first valid PUNCH (responder)
 	pongCh := make(chan *net.UDPAddr, 1) // PONG seen (initiator)
 	go func() {
-		defer close(rxStopped)
+		defer workers.Done()
 		buf := make([]byte, 2048)
-		for {
+		for ctx.Err() == nil {
 			_ = sock.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 			n, from, err := sock.ReadFromUDP(buf)
 			if err != nil {
 				select {
 				case <-ctx.Done():
-					return
-				case <-stopRx:
 					return
 				default:
 					if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -214,59 +215,48 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 				ack := buildPacket(pktPong, selfID, p.GrantID, nonce, priv)
 				_, _ = sock.WriteToUDP(ack, from)
 				writeMu.Unlock()
-				select {
-				case peerCh <- from:
-				default:
+				if !p.Initiator {
+					peerCh <- from
+					return
 				}
 			}
-			if pktType == pktPong {
-				select {
-				case pongCh <- from:
-				default:
-				}
+			if pktType == pktPong && p.Initiator {
+				pongCh <- from
 				return
 			}
 		}
 	}()
 
-	var peer *net.UDPAddr
+	// Release the socket before QUIC or another probe can start. In
+	// particular, a timed-out exchange must not leave a stray reader.
+	ready := peerCh
 	if p.Initiator {
-		select {
-		case peer = <-pongCh:
-		case <-ctx.Done():
-			return nil, fmt.Errorf("punch: no reply from %s within %s", p.PeerID, timeout)
-		}
-	} else {
-		select {
-		case peer = <-peerCh:
-		case <-ctx.Done():
-			return nil, fmt.Errorf("punch: no packets from %s within %s", p.PeerID, timeout)
-		}
+		ready = pongCh
+	}
+	var peer *net.UDPAddr
+	select {
+	case peer = <-ready:
+	case <-ctx.Done():
+	}
+	cancel()
+	workers.Wait()
+	_ = sock.SetReadDeadline(time.Time{})
+	if peer == nil {
+		return nil, fmt.Errorf("punch: no reply from %s: %w", p.PeerID, ctx.Err())
 	}
 
-	// Hand the socket to QUIC: stop discovery and punch reads, wait for
-	// the read loop to release the socket, clear the loop's expired
-	// deadline and dial or listen. quic-go never sets read deadlines
-	// itself, so a stale one would break all of its receives.
-	close(stopRx)
-	<-rxStopped
-	_ = sock.SetReadDeadline(time.Time{})
-	cancel()
-
-	// Both roles present their device certificate and require one from
-	// the peer: the dialer additionally pins the exact peer device key.
-	tlsCfg, err := selfTLS(priv)
+	// Both sides pin the identity from the same coordination grant.
+	peerCfg, err := peerTLS(priv, p.PeerKey)
 	if err != nil {
 		return nil, err
 	}
-	peerCfg := tlsCfg.Clone()
-	peerCfg.InsecureSkipVerify = true //nolint:gosec // peer device key pinned below
-	peerCfg.VerifyPeerCertificate = verifyPeerKey(p.PeerKey)
 
+	handshake, stop := context.WithTimeout(parent, timeout+4*time.Second)
+	defer stop()
 	start := time.Now()
 	if p.Initiator {
 		qcfg := highBDPConfig()
-		conn, err := quic.Dial(context.Background(), sock, peer, peerCfg, qcfg)
+		conn, err := quic.Dial(handshake, sock, peer, peerCfg, qcfg)
 		if err != nil {
 			return nil, fmt.Errorf("punch: quic dial: %w", err)
 		}
@@ -276,17 +266,16 @@ func Exchange(ctx context.Context, sock *net.UDPConn, selfID string, priv ed2551
 	// Responder: run a QUIC listener bound to the punched socket. The
 	// accept window slightly exceeds the overall punch timeout so a slow
 	// initiator still gets in.
-	listener, err := quic.Listen(sock, tlsCfg, highBDPConfig())
+	listener, err := quic.Listen(sock, peerCfg, highBDPConfig())
 	if err != nil {
 		return nil, fmt.Errorf("punch: quic listen: %w", err)
 	}
-	acceptCtx, acceptCancel := context.WithTimeout(context.Background(), timeout+4*time.Second)
-	defer acceptCancel()
-	conn, err := listener.Accept(acceptCtx)
+	conn, err := listener.Accept(handshake)
 	if err != nil {
 		_ = listener.Close()
 		return nil, fmt.Errorf("punch: quic accept: %w", err)
 	}
+	context.AfterFunc(conn.Context(), func() { _ = listener.Close() })
 	return &Result{Conn: conn, RemoteUDP: peer, Elapsed: time.Since(start)}, nil
 }
 
@@ -326,10 +315,10 @@ func verifyPeerKey(want ed25519.PublicKey) func([][]byte, [][]*x509.Certificate)
 	}
 }
 
-// SelfTLS creates the ephemeral self-signed certificate presented on
+// peerTLS creates the ephemeral self-signed certificate presented on
 // direct links. Its key is the device identity key, so the certificate is
 // never a secret and rotating it means re-enrolling.
-func selfTLS(priv ed25519.PrivateKey) (*tls.Config, error) {
+func peerTLS(priv ed25519.PrivateKey, peerKey ed25519.PublicKey) (*tls.Config, error) {
 	tmpl := x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: "frphk-device"},
@@ -344,19 +333,12 @@ func selfTLS(priv ed25519.PrivateKey) (*tls.Config, error) {
 	}
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{ALPN},
-		Certificates: []tls.Certificate{cert},
-		ClientAuth:   tls.RequireAnyClientCert,
-		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			// Server-side role: accept any client cert here; per-peer key
-			// pinning happens after the handshake via ConnectionState when
-			// needed. Punch dialers always pin (see verifyPeerKey).
-			if len(rawCerts) == 0 {
-				return errors.New("punch: client presented no certificate")
-			}
-			return nil
-		},
+		MinVersion:            tls.VersionTLS13,
+		NextProtos:            []string{ALPN},
+		Certificates:          []tls.Certificate{cert},
+		ClientAuth:            tls.RequireAnyClientCert,
+		InsecureSkipVerify:    true, //nolint:gosec // exact device key pinned below
+		VerifyPeerCertificate: verifyPeerKey(peerKey),
 	}, nil
 }
 
@@ -370,47 +352,39 @@ func PeerKeyFromState(cs quic.ConnectionState) (ed25519.PublicKey, bool) {
 	return pub, ok
 }
 
-// RelayHeader prefixes datagrams sent over server-relayed peer streams so
-// both sides can frame IP packets without inventing a new wire protocol:
-// [len(4)][packet] repeated.
-func WriteRelayDatagram(w interface{ Write([]byte) (int, error) }, packet []byte) error {
-	// ONE Write for header+body: two separate writes can leave a bare
-	// length prefix behind if the stream dies between them, permanently
-	// desyncing the peer's reader.
+const maxRelayDatagram = 1 << 18
+
+// WriteRelayDatagram writes a [length(4)][packet] frame. Callers must
+// serialize all writers and retire the stream after a failed write.
+func WriteRelayDatagram(w io.Writer, packet []byte) error {
+	if len(packet) == 0 || len(packet) > maxRelayDatagram {
+		return errors.New("punch: relay datagram size out of range")
+	}
 	buf := make([]byte, 4+len(packet))
 	binary.BigEndian.PutUint32(buf[:4], uint32(len(packet)))
 	copy(buf[4:], packet)
-	_, err := w.Write(buf)
+	n, err := w.Write(buf)
+	if err == nil && n != len(buf) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
-// ReadRelayDatagram reads one length-prefixed datagram.
-func ReadRelayDatagram(r interface{ Read([]byte) (int, error) }) ([]byte, error) {
+// ReadRelayDatagram accepts arbitrarily fragmented stream reads.
+func ReadRelayDatagram(r io.Reader) ([]byte, error) {
 	var hdr [4]byte
-	if _, err := readFull(r, hdr[:]); err != nil {
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if n == 0 || n > 1<<18 {
+	if n == 0 || n > maxRelayDatagram {
 		return nil, errors.New("punch: relay datagram size out of range")
 	}
 	buf := make([]byte, n)
-	if _, err := readFull(r, buf); err != nil {
+	if _, err := io.ReadFull(r, buf); err != nil {
 		return nil, err
 	}
 	return buf, nil
-}
-
-func readFull(r interface{ Read([]byte) (int, error) }, buf []byte) (int, error) {
-	total := 0
-	for total < len(buf) {
-		n, err := r.Read(buf[total:])
-		total += n
-		if err != nil {
-			return total, err
-		}
-	}
-	return total, nil
 }
 
 // Grant provides a tiny helper for deterministic role selection.

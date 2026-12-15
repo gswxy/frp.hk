@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/gswxy/frp.hk/internal/protocol"
@@ -62,9 +63,10 @@ func (c quicStreamConn) RemoteAddr() net.Addr { return c.sess.RemoteAddr() }
 // to multiplexed streams; the first stream opened by the client is the
 // control stream, exactly like the smux transport.
 type QuicLink struct {
-	conn net.PacketConn
-	sess *quic.Conn
-	ctrl *quic.Stream
+	conn   net.PacketConn
+	sess   *quic.Conn
+	ctrl   *quic.Stream
+	ctrlMu sync.Mutex // header and payload form one control frame
 }
 
 // DialQuic dials the server control plane over QUIC with fingerprint
@@ -123,6 +125,8 @@ func (q *QuicLink) Send(t protocol.MsgType, payload any) error {
 			return err
 		}
 	}
+	q.ctrlMu.Lock()
+	defer q.ctrlMu.Unlock()
 	return protocol.WriteFrame(q.ctrl, t, 0, body)
 }
 
