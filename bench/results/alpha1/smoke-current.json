@@ -1,0 +1,91 @@
+{
+  "started_utc": "2026-12-15T01:04:43+00:00",
+  "passed": 11,
+  "total": 11,
+  "ok": true,
+  "tests": {
+    "tcp": [
+      {
+        "ok": true,
+        "sent": 65536,
+        "received": 65536,
+        "sha256_match": true,
+        "elapsed_ms": 244.3
+      },
+      {
+        "ok": true,
+        "sent": 65536,
+        "received": 65536,
+        "sha256_match": true,
+        "elapsed_ms": 221.7
+      },
+      {
+        "ok": true,
+        "sent": 65536,
+        "received": 65536,
+        "sha256_match": true,
+        "elapsed_ms": 245.6
+      }
+    ],
+    "udp": [
+      {
+        "ok": true,
+        "sent": 256,
+        "received": 256,
+        "sha256_match": true,
+        "elapsed_ms": 54.5
+      },
+      {
+        "ok": true,
+        "sent": 256,
+        "received": 256,
+        "sha256_match": true,
+        "elapsed_ms": 47.3
+      },
+      {
+        "ok": true,
+        "sent": 256,
+        "received": 256,
+        "sha256_match": true,
+        "elapsed_ms": 52.3
+      }
+    ],
+    "stcp": [
+      {
+        "ok": true,
+        "sent": 65536,
+        "received": 65536,
+        "sha256_match": true,
+        "elapsed_ms": 184.3
+      },
+      {
+        "ok": true,
+        "sent": 65536,
+        "received": 65536,
+        "sha256_match": true,
+        "elapsed_ms": 180.4
+      },
+      {
+        "ok": true,
+        "sent": 65536,
+        "received": 65536,
+        "sha256_match": true,
+        "elapsed_ms": 197.2
+      }
+    ],
+    "http": [
+      {
+        "ok": true,
+        "status": 200,
+        "boot": true,
+        "elapsed_ms": 170.1
+      },
+      {
+        "ok": true,
+        "status": 200,
+        "boot": true,
+        "elapsed_ms": 117.1
+      }
+    ]
+  }
+}

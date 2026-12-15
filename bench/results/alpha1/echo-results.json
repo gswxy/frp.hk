@@ -1,0 +1,106 @@
+{
+  "test": "tcp-echo-v1",
+  "ok": true,
+  "order": "ABBAABBA",
+  "rounds": 4,
+  "timeout_s": 30.0,
+  "short_bytes": 64,
+  "bytes": 1048576,
+  "payload_sha256": "c5f7a5369ea5a89e27ad22c2ff35242781724593e907aebd82331ae6471fcbaf",
+  "targets": {
+    "A": {
+      "median": {
+        "short_rtt_ms": 94.692586,
+        "short_echo_ms": 94.6322465,
+        "bulk_connect_ms": 0.06282599999999999,
+        "bulk_ms": 7634.4572045,
+        "bulk_mbps": 1.0988015
+      },
+      "samples": [
+        {
+          "round": 1,
+          "short_rtt_ms": 93.033559,
+          "short_echo_ms": 89.921147,
+          "bulk_connect_ms": 0.064137,
+          "bulk_ms": 6978.219366,
+          "bulk_mbps": 1.202113,
+          "received_sha256": "c5f7a5369ea5a89e27ad22c2ff35242781724593e907aebd82331ae6471fcbaf"
+        },
+        {
+          "round": 2,
+          "short_rtt_ms": 94.700527,
+          "short_echo_ms": 94.639738,
+          "bulk_connect_ms": 0.055309,
+          "bulk_ms": 7666.173976,
+          "bulk_mbps": 1.094237,
+          "received_sha256": "c5f7a5369ea5a89e27ad22c2ff35242781724593e907aebd82331ae6471fcbaf"
+        },
+        {
+          "round": 3,
+          "short_rtt_ms": 94.684645,
+          "short_echo_ms": 94.624755,
+          "bulk_connect_ms": 0.065102,
+          "bulk_ms": 7708.086012,
+          "bulk_mbps": 1.088287,
+          "received_sha256": "c5f7a5369ea5a89e27ad22c2ff35242781724593e907aebd82331ae6471fcbaf"
+        },
+        {
+          "round": 4,
+          "short_rtt_ms": 94.738488,
+          "short_echo_ms": 94.677149,
+          "bulk_connect_ms": 0.061515,
+          "bulk_ms": 7602.740433,
+          "bulk_mbps": 1.103366,
+          "received_sha256": "c5f7a5369ea5a89e27ad22c2ff35242781724593e907aebd82331ae6471fcbaf"
+        }
+      ]
+    },
+    "B": {
+      "median": {
+        "short_rtt_ms": 94.41753750000001,
+        "short_echo_ms": 94.3560635,
+        "bulk_connect_ms": 0.0621825,
+        "bulk_ms": 2328.7737765,
+        "bulk_mbps": 3.6023905000000003
+      },
+      "samples": [
+        {
+          "round": 1,
+          "short_rtt_ms": 106.828697,
+          "short_echo_ms": 106.76158,
+          "bulk_connect_ms": 0.060596,
+          "bulk_ms": 2347.539227,
+          "bulk_mbps": 3.573362,
+          "received_sha256": "c5f7a5369ea5a89e27ad22c2ff35242781724593e907aebd82331ae6471fcbaf"
+        },
+        {
+          "round": 2,
+          "short_rtt_ms": 96.818377,
+          "short_echo_ms": 96.763074,
+          "bulk_connect_ms": 0.063769,
+          "bulk_ms": 2310.008326,
+          "bulk_mbps": 3.631419,
+          "received_sha256": "c5f7a5369ea5a89e27ad22c2ff35242781724593e907aebd82331ae6471fcbaf"
+        },
+        {
+          "round": 3,
+          "short_rtt_ms": 88.424196,
+          "short_echo_ms": 88.36321,
+          "bulk_connect_ms": 0.075664,
+          "bulk_ms": 2253.119154,
+          "bulk_mbps": 3.723109,
+          "received_sha256": "c5f7a5369ea5a89e27ad22c2ff35242781724593e907aebd82331ae6471fcbaf"
+        },
+        {
+          "round": 4,
+          "short_rtt_ms": 92.016698,
+          "short_echo_ms": 91.949053,
+          "bulk_connect_ms": 0.057807,
+          "bulk_ms": 2433.68465,
+          "bulk_mbps": 3.446876,
+          "received_sha256": "c5f7a5369ea5a89e27ad22c2ff35242781724593e907aebd82331ae6471fcbaf"
+        }
+      ]
+    }
+  }
+}

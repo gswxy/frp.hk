@@ -1,0 +1,15 @@
+{
+  "transport": "TCP over isolated Linux TUN to a remote Linux TUN through the test server's mesh relay",
+  "bytes": 18874368,
+  "seconds": 53.018,
+  "mbps": 2.85,
+  "sha256": "03ee0c74431d29711d088560bd97ec8db6bb81e97308d0cf14c36887bc06e7d8",
+  "receiver_hash_verified": true,
+  "client_connections": 1,
+  "client_mesh_joins": 1,
+  "peer_relay_streams": 2,
+  "client_link_down": 0,
+  "client_frame_errors": 0,
+  "members_and_addresses_restored": true,
+  "temporary_client_removed": true
+}

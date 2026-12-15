@@ -1,0 +1,67 @@
+{
+  "transport": "Chrome on localhost over an SSH-forwarded HTTP origin. Remote provider over WebRTC.",
+  "signals": [
+    [
+      "/.frphk/boot.js",
+      "200"
+    ],
+    [
+      "/.frphk/api/session",
+      "200"
+    ],
+    [
+      "/.frphk/api/offer",
+      "200"
+    ],
+    [
+      "/.frphk/api/answer",
+      "200"
+    ]
+  ],
+  "web": {
+    "sessions": 1,
+    "failed": 0,
+    "active": 0,
+    "bytes_direct": 1050624
+  },
+  "state": {
+    "mode": "direct+worker"
+  },
+  "full": {
+    "status": 200,
+    "bytes": 1048576,
+    "hash": "aca1cd027e979588d14b877b7b0cb8585ad9fec599eb45801992ee5382b3760f",
+    "direct": "1",
+    "trailer": "aca1cd027e979588d14b877b7b0cb8585ad9fec599eb45801992ee5382b3760f",
+    "range": null,
+    "ms": 3223
+  },
+  "part": {
+    "status": 206,
+    "bytes": 1024,
+    "hash": "4613a38a7f79ada3fc343ea4de1488f8828f0fe602d8cb7bdce958040b204b8b",
+    "direct": "1",
+    "trailer": "4613a38a7f79ada3fc343ea4de1488f8828f0fe602d8cb7bdce958040b204b8b",
+    "range": "bytes 1024-2047/1048576",
+    "ms": 1568
+  },
+  "second": {
+    "status": 206,
+    "bytes": 1024,
+    "hash": "4613a38a7f79ada3fc343ea4de1488f8828f0fe602d8cb7bdce958040b204b8b",
+    "direct": "1",
+    "trailer": "4613a38a7f79ada3fc343ea4de1488f8828f0fe602d8cb7bdce958040b204b8b",
+    "range": "bytes 2048-3071/1048576",
+    "ms": 1544
+  },
+  "fallback": {
+    "status": 200,
+    "bytes": 1048576,
+    "hash": "aca1cd027e979588d14b877b7b0cb8585ad9fec599eb45801992ee5382b3760f",
+    "direct": null,
+    "trailer": null,
+    "range": null,
+    "ms": 4857
+  },
+  "failures": []
+}
