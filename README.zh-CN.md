@@ -1,107 +1,92 @@
-# FRP.HK
+# FRP.HK · Hybrid Kernel 混合连接内核
 
-**新一代轻量级、完全自主部署的网络连接引擎:把本地应用发布到公网、把应用私密分享给指定的人、(开发中)跨地域组网互联 —— 全部通过一个网页控制台管理。**
+**源于穿透，不止于穿透。** 新一代自托管网络引擎。
 
-[English](README.md) · [官网](https://frp.hk) · [下载](https://github.com/gswxy/frp.hk/releases)
+[English](README.md) · [官网](https://frp.hk) · [GitHub Releases](https://github.com/gswxy/frp.hk/releases) · [更新日志](CHANGELOG.zh-CN.md)
 
-> **当前状态:v0.1 Alpha,积极开发中。** 公网转发核心已实现并通过端到端测试;异地组网与 P2P 直连正在开发中,如实标注。请勿用于关键生产环境。
+部署一台服务端，在每台绑定设备上运行一个后台客户端。你可以通过内置控制台发布应用、授权另一台设备私密访问，也可以把多台设备加入虚拟网络。混合连接内核可以协商设备间直连，也可以通过你的服务器中继流量。
 
-FRP.HK 是独立开源项目(Apache-2.0),并非原版 [FRP](https://github.com/fatedier/frp) 的官方发行版或分支。我们研究了 FRP 的架构作为参照,并以同等广度的平台支持为目标,同时改变使用模式:**一台自部署的服务端 + 每台设备一个后台客户端,其余一切都在网页控制台完成。**
+**v0.2.0-alpha.1** 供测试使用。关键业务请继续使用已经验证的链路。FRP.HK 是独立的 Apache-2.0 项目，与 [frp](https://github.com/fatedier/frp) 官方无关联，两者的协议和配置格式互不兼容。
 
-## 工作原理
+## 按用途选择连接方式
 
-```
-                        ┌──────────────────────────┐
-   访问者 / 手机 ───────▶  你的服务器 (frphk-server)
-                        │  · 控制平面 (TLS)         │
-                        │  · 公网端口               │
-                        │  · HTTP 域名路由          │
-                        │  · 内嵌网页控制台          │
-                        └────────────┬─────────────┘
-                                     │ TLS + 多路复用数据流
-              ┌──────────────────────┼──────────────────────┐
-              ▼                      ▼                      ▼
-        frphk-client            frphk-client            frphk-client
-        (家庭服务器)             (NAS / 软路由)           (办公室电脑)
-```
+| 用途 | 实现方式 | 验证范围与限制 |
+| --- | --- | --- |
+| 发布公网应用 | 转发 TCP、UDP 端口，或按域名路由 HTTP | 已通过自动化端到端测试和 Linux 真网检查 |
+| 提供 HTTPS | 配置自己的证书或启用 ACME。独立端口透传用 `tls` | 已实现。公信证书的签发与续期需要在实际站点验证 |
+| 私密访问 TCP 服务 | 为另一台已绑定设备分配 STCP 入口 | 已测试中继和半关闭。QUIC 直连受网络条件影响 |
+| 多台设备组网 | TUN 接口、IPv4 地址、设备间链路、子网路由与 ACL | 实验性功能。一次跨网 Linux TUN 中继传输 18 MiB，SHA-256 一致 |
+| 分担网站下载流量 | 首屏加载后，智能直连尝试建立浏览器到设备的 WebRTC 数据通道 | 实验性功能，默认关闭。Chrome 已验证直连下载、范围请求和 HTTP 回退。访客可能获知源站 IP |
+| 手机加入虚拟网络 | 实验性中继组网，仅按 IPv4 对端添加主机路由 | Android 已构建测试 APK。iOS 与 HarmonyOS 仍需原生平台验证 |
 
-- **frphk-server**:单二进制,装在你自己的 VPS 或家庭服务器上。配置存于 SQLite,把应用发布到公网端口,并提供内嵌网页控制台。
-- **frphk-client**:每台设备一个无界面后台服务。用一次性凭证绑定一次,之后配置全部由服务端下发:不改配置文件,变更不重装。
-- **frp.hk 官网只提供文档与下载。已部署的软件永不访问官网。**
+构建状态见[平台矩阵](docs/platforms.zh-CN.md)。IPv6 尚未在真实网络中验证。
 
-## 当前已实现
+## 试用一个 HTTP 应用
 
-| 能力 | 状态 |
-| --- | --- |
-| TCP 转发(游戏 / SSH / 远程桌面等) | ✅ 已实现,通过端到端测试 |
-| UDP 转发 | ✅ 已实现,通过端到端测试 |
-| HTTP 反向代理(Host / 二级域名路由,保留访客 IP) | ✅ 已实现,通过端到端测试 |
-| TLS 透传端口 | ✅ 已实现 |
-| 私密访问(仅限受邀的应用,STCP 等效) | ✅ 已实现,通过端到端测试 |
-| 一次性绑定凭证、设备重命名 / 撤销 | ✅ 已实现,通过端到端测试 |
-| 配置版本管理(下发确认 + 失败保留上一份有效配置) | ✅ 已实现,通过端到端测试 |
-| 服务端强制执行的单连接带宽限制 | ✅ 已实现,通过端到端测试 |
-| 本地健康检查,控制台展示真实状态 | ✅ 已实现 |
-| 内嵌双语控制台(简体中文 / English) | ✅ 已实现 |
-| 原生系统服务:systemd / launchd / rc.d / Windows 服务 | ✅ 已实现 |
-| 异地组网(虚拟 IP、子网路由) | 🚧 开发中 |
-| P2P 直连(NAT 穿透) | 🚧 开发中 |
-| QUIC / KCP / WebSocket 传输 | 🚧 计划中 |
-| Android / iOS 客户端 | 🚧 计划中 |
-| ACME 自动 HTTPS | 🚧 计划中(当前使用自签证书 + 端口访问,客户端证书锁定不受影响) |
+示例使用一台 Linux 服务器和一台待绑定设备。设备只需能访问控制端口。控制台和演示用的 HTTP 入口都只监听服务器本机。
 
-逐平台、如实标注的支持矩阵:[docs/platforms.md](docs/platforms.md)。
+### 1. 准备两个二进制文件
 
-## 快速开始
-
-### 1. 部署服务端
+如果 [Releases](https://github.com/gswxy/frp.hk/releases) 已提供对应版本，可下载配套的服务端和客户端。也可以在源码目录里用 Go 1.26.4 和 Make 构建。构建时会嵌入仓库中已有的控制台。
 
 ```sh
-# 带 systemd 的 Linux 服务器(脚本安装二进制 + 系统服务):
-sudo sh -c "$(curl -fsSL https://frp.hk/install-server.sh)"
-# 或从 Releases 手动下载后运行:
-frphk-server run
+make build VERSION=v0.2.0-alpha.1
+go test ./... -count=1 -timeout 180s
 ```
 
-首次启动会打印**一次性安装码**,并在 7400 端口提供控制台。浏览器打开 `http://<服务器>:7400`,输入安装码、设置管理员密码。防火墙需放行:7000(设备控制平面)、7400(控制台),以及后续创建应用时使用的公网端口。若控制台不应直接暴露公网,请置于反向代理之后或使用 SSH 隧道访问。
+### 2. 启动服务端
 
-### 2. 绑定设备
-
-控制台 →「添加设备」→ 复制展示的命令,在目标设备上执行:
+分别在两台机器上选择**仓库之外**的新工作目录，将对应的二进制文件放入其中的 `bin/`，避免将生成的密钥写进仓库。在服务器上首次执行以下命令，并保持服务端运行。以后启动只需执行最后一行。
 
 ```sh
-frphk-client enroll --server your-server.example.com:7000 \
-    --token <一次性凭证> --fingerprint <服务器指纹>
-frphk-client service install && frphk-client service start
+umask 077
+mkdir -p demo-server
+cat > demo-server/server.toml <<'TOML'
+[server]
+bind = "0.0.0.0:7000"
+web_bind = "127.0.0.1:7400"
+vhost_http_bind = "127.0.0.1:8088"
+data_dir = "./demo-server/data"
+punch_port = 0
+TOML
+./bin/frphk-server run --config ./demo-server/server.toml
 ```
 
-### 3. 发布应用
+在服务器本机打开[控制台](http://127.0.0.1:7400/)。如果服务器在远端，先在操作电脑上运行以下命令并保持隧道连接。
 
-控制台 →「发布应用」→ 选择设备 → 选模板(Minecraft、SSH、网页服务等)或填写本地地址 → 选择谁可以访问 → 完成。控制台展示访问地址与真实运行状态(设备在线 ≠ 应用可访问 —— 控制台会区分这两者)。
+```sh
+ssh -N -L 7400:127.0.0.1:7400 -L 8088:127.0.0.1:8088 admin@server.example.com
+```
 
-## 为什么做这个项目(设计目标)
+输入服务端日志里的安装码，设置管理员密码。点击「添加设备」，在 15 分钟内使用一次性凭证并核对证书指纹。
 
-- **只做自主部署。** 没有账号、没有公共节点、没有厂商。你的服务器、你的数据、你的流量。软件永不回连任何官方服务。
-- **比配置文件更低的使用门槛。** 服务端是唯一配置源;客户端只是可审计的执行者。
-- **真实的状态展示。** 控制台区分四件经常被混为一谈的事:设备在线、配置已生效、转发进行中、本地应用真实响应。
-- **诚实的性能。** 低资源占用是明确目标(客户端空闲内存为数十 MB 级),基准测试方法与可复现脚本见 [bench/](bench/README.md)。在用已发布脚本复现之前,不宣称任何性能数字。
-- **平台广度不缩水。** 发行矩阵覆盖 linux/{amd64,386,arm,arm64,riscv64,loong64,mips*}、windows/{amd64,386,arm64}、darwin/{amd64,arm64}、freebsd、openbsd —— 哪些*已实测*、哪些*仅编译通过*,见 [docs/platforms.md](docs/platforms.md)。
+### 3. 绑定并运行设备
 
-## 安全模型(简版)
+在目标设备上替换服务器域名和引号里的两个占位符。使用新的状态目录，并限制该目录的访问权限。
 
-设备身份 = 设备本地生成的 ed25519 密钥,私钥永不离开设备。绑定期使用短时效一次性凭证。客户端锁定注册时展示的服务器证书指纹,无需公共 CA 即可保障 TLS 安全。控制台会话、绑定凭证、访问密钥均仅存哈希,明文只展示一次。带宽与端口分配由服务端强制执行。零遥测。完整模型:[docs/security.md](docs/security.md)。
+```sh
+./bin/frphk-client enroll --server server.example.com:7000 \
+  --token '<one-time-token>' --fingerprint '<sha256-fingerprint>' \
+  --name demo-device --state-dir "$PWD/demo-device"
+./bin/frphk-client run --config "$PWD/demo-device/client.toml"
+```
 
-## 文档
+### 4. 验证路由
 
-- [服务端部署](docs/deploy-server.md)
-- [设备绑定](docs/enroll-devices.md)
-- [发布应用](docs/publish-apps.md)
-- [私密访问](docs/private-access.md)
-- [平台支持矩阵](docs/platforms.md)
-- [安全模型](docs/security.md)
-- [性能基准](bench/README.md)
-- [与原版 FRP 的兼容性说明](docs/frp-compat.md)
+选择「新建应用」→ 目标设备 →「网页服务」。将本地地址设为设备上正在运行的 HTTP 服务，例如 `127.0.0.1:8080`。自定义域名填写 `demo.example.com`。在操作电脑上通过隧道测试，无需修改 DNS。
 
-## 开源协议
+```sh
+curl --fail --show-error -H 'Host: demo.example.com' http://127.0.0.1:8088/
+```
 
-Apache-2.0。第三方组件见 [NOTICE](NOTICE)。FRP.HK 是独立项目,与原版 FRP 作者无关联、未获其背书。
+应当收到源站响应。服务端按 Host 请求头选择应用。如需对外发布，参见[部署指南](docs/deploy-server.zh-CN.md)。
+
+## 使用指南
+
+- [部署与备份服务端](docs/deploy-server.zh-CN.md) · [绑定或更换设备](docs/enroll-devices.zh-CN.md)
+- [发布应用](docs/publish-apps.zh-CN.md) · [配置私密访问](docs/private-access.zh-CN.md)
+- [搭建虚拟网络](docs/mesh.zh-CN.md) · [测试智能直连](docs/smart-direct.zh-CN.md)
+- [安全模型](docs/security.zh-CN.md) · [平台矩阵](docs/platforms.zh-CN.md) · [移动客户端](docs/mobile.zh-CN.md)
+- [与 frp 的兼容性](docs/frp-compat.zh-CN.md) · [基准测试方法](bench/README.zh-CN.md)
+
+[Apache-2.0 许可证](LICENSE) · [第三方声明](NOTICE) · [报告安全问题](SECURITY.md)

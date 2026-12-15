@@ -4,7 +4,18 @@
 
 **面向 iOS 16 及以上 arm64 真机的实验性源码。** 主应用使用 SwiftUI，提供简体中文与英文界面。内嵌的 [Packet Tunnel Provider](https://developer.apple.com/documentation/networkextension/nepackettunnelprovider) 通过 Apple 的[数据包接口](https://developer.apple.com/documentation/networkextension/nepackettunnelflow)收发 IP 数据包。扩展使用 [Go 移动核心](../core)读取已固定指纹的绑定状态，处理虚拟网络成员与中继流量。
 
-Linux 端已检查 Objective-C 绑定声明、Swift 语法、Shell 语法、工程描述和权限文件结构。Xcode 构建、Swift 路由测试程序执行、开发者权限配置、真机安装和实际隧道行为仍需在 Mac 与已签名真机上验证。当前不提供已签名的 IPA。
+在 Linux 上，Swift 6.1.3 已解析全部 6 个 Swift 文件，编译共享路由策略并成功运行其测试。另已生成 Objective-C 绑定，检查 Shell、工程描述和权限文件语法。Xcode 构建、开发者权限配置、真机安装和实际隧道行为仍需在 Mac 与已签名真机上验证。当前不提供已签名的 IPA。
+
+## 单独检查路由选择
+
+安装 Swift 与 Foundation 后，可在 Linux 或 macOS 的仓库根目录执行下列命令。该测试核对网段、对端列表和数据包方向，无需创建 VPN。
+
+```sh
+temp=$(mktemp -d) &&
+  swiftc -swift-version 5 mobile/ios/Shared/MeshPolicy.swift mobile/ios/Tests/main.swift \
+    -o "$temp/check-routes" &&
+  "$temp/check-routes"
+```
 
 ## 在 macOS 上生成并构建工程
 

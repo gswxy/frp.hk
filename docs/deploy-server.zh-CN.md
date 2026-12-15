@@ -1,83 +1,69 @@
-# 部署 FRP.HK 服务端
+# 在 Linux 上部署服务端
 
-本指南假设一台 Linux 服务器(任意 amd64/arm64 VPS 均可)。其他平台步骤相同、更换为对应原生二进制即可;其实际验证状态见 [platforms.md](platforms.md)。
+[English](deploy-server.md) · [概览](../README.zh-CN.md) · [安全模型](security.zh-CN.md)
 
-English version: [deploy-server.md](deploy-server.md).
+选择自己管理且有空闲 TCP 控制端口的主机。临时前台测试可用[快速开始](../README.zh-CN.md)。下面以独立的 systemd 主机和 Linux amd64 压缩包为例，请按主机架构调整文件名。
 
-## 1. 安装
+## 安装与初始化
 
-一行安装(安装二进制、生成 `/etc/frphk/server.toml`、注册 systemd 服务):
-
-```sh
-sudo sh -c "$(curl -fsSL https://frp.hk/install-server.sh)"
-```
-
-手动安装:
+使用 [GitHub Releases](https://github.com/gswxy/frp.hk/releases) 时，从同一版本获取压缩包与 `checksums.txt`。确认对应文件校验通过后再解压。
 
 ```sh
-# 从 Releases 选择你系统/架构对应的压缩包:
-# https://github.com/gswxy/frp.hk/releases
-wget https://github.com/gswxy/frp.hk/releases/latest/download/frphk-linux-amd64.tar.gz
-sha256sum -c <(grep 'frphk-linux-amd64.tar.gz$' checksums.txt)   # 校验!
-tar -xzf frphk-linux-amd64.tar.gz
-sudo install -m0755 frphk-linux-amd64/frphk-server /usr/local/bin/
-sudo frphk-server init          # 生成 /etc/frphk/server.toml
-sudo frphk-server service install && sudo frphk-server service start
+grep ' frphk-linux-amd64.tar.gz$' checksums.txt | sha256sum -c - &&
+  tar -xzf frphk-linux-amd64.tar.gz &&
+  sudo install -m 0755 frphk-linux-amd64/frphk-server /usr/local/bin/frphk-server
 ```
 
-## 2. 首次初始化
+从源码构建时，执行 `make build VERSION=v0.2.0-alpha.1`，改为安装 `bin/frphk-server`。创建 `/etc/frphk/server.toml` 并将权限设为 `0600`。确认服务进程的工作目录里没有同名 `server.toml` 覆盖它。
 
-`frphk-server` 首次启动会在日志里打印**一次性安装码**(`journalctl -u frphk-server | grep setup_code` 可见)。
+```toml
+[server]
+bind = "0.0.0.0:7000"
+web_bind = "127.0.0.1:7400"
+data_dir = "/var/lib/frphk"
+vhost_http_bind = ""
+vhost_https_bind = ""
+punch_port = 7001
+relay_only = false
 
-浏览器打开控制台:
-
+[log]
+level = "info"
 ```
-http://<你的服务器>:7400
+
+依次执行 `sudo /usr/local/bin/frphk-server service install` 和 `sudo /usr/local/bin/frphk-server service start`。从 `sudo journalctl -u frphk-server` 查看首次安装码。在服务器本机打开[控制台](http://127.0.0.1:7400/)，或在操作电脑上建立 SSH 隧道。
+
+```sh
+ssh -N -L 7400:127.0.0.1:7400 admin@server.example.com
 ```
 
-输入安装码并设置管理员密码(至少 10 位)。安装码一次性使用,初始化完成后即失效。
+设置至少 10 个字符的独立管理员密码。限制日志访问权限。新配置默认使用 `web_bind = "127.0.0.1:7400"`。已有部署在放行端口前请先检查配置，保持控制台仅供内部管理使用。
 
-## 3. 网络清单
+## 选择监听端口
 
-| 端口 | 用途 | 放行范围 |
+| 监听项 | 用途 | 开放范围 |
 | --- | --- | --- |
-| 7000(配置 `bind`) | 设备控制平面(TLS) | 若设备从公网接入则放行公网 |
-| 7400(配置 `web_bind`) | 管理控制台 + 管理 API | 建议通过防火墙或反向代理限制,见下 |
-| 80 / 443(`vhost_http_bind` / `vhost_https_bind`) | HTTP/HTTPS 前置入口 | 若发布网站则放行公网 |
-| 应用端口(默认 10000–30000) | 已发布的 TCP/UDP 应用 | 按应用逐个放行 |
+| TCP `bind`，默认 7000 | 设备绑定与默认 TLS 控制连接 | 已绑定和正在绑定的设备 |
+| TCP `web_bind`，示例为 7400 | 控制台和管理 API | 本机回环配合 SSH，或受保护的管理网络 |
+| TCP `vhost_http_bind` 和 `vhost_https_bind` | 按 Host 发布网站，留空关闭 | 仅在发布网站时开放 |
+| 应用的 TCP 或 UDP 端口 | 对应的公网应用 | 仅放行选中的端口。自动分配默认范围为 10000–30000 |
+| UDP `punch_port` 至 `punch_port + 2`，默认 7001–7003 | STUN 与 NAT 探测 | 用于设备直连和浏览器 STUN。设为 `punch_port = 0` 可关闭探测 |
+| UDP `quic_bind` | 可选 QUIC 控制连接，留空关闭 | 使用 `transport = "quic"` 的设备 |
 
-控制台已有 argon2id 会话认证、登录限流与 CSRF 防护,但仍建议纵深防御:把 `web_bind` 绑定到 127.0.0.1 后用 SSH 隧道或自带 TLS 的反向代理访问;或明确知情后直接暴露并保持强口令。
+客户端用设备控制端口加一推导第一个 UDP 探测端口，请保持两端配置一致。第二个端口用于映射探测，第三个端口用于发送锥型 NAT 测试响应。使用 QUIC 控制连接时，建议 TCP 和 UDP 使用相同的端口号，例如 `quic_bind = "0.0.0.0:7000"`。首次绑定仍需 TCP。
 
-## 4. 配置域名(可选)
+对于只有内网接口、通过公网地址映射的主机，`public_ip` 可以指定浏览器收到的 STUN 地址。DNS 和端口映射仍需单独配置。`relay_only = true` 要求设备间使用服务端中继。浏览器流量由独立的[智能直连](smart-direct.zh-CN.md)设置控制。
 
-要用好记的域名发布 HTTP 应用:
+## 网站证书
 
-1. 给服务器添加 DNS A/AAAA 记录(如 `demo.example.com`)。
-2. 控制台 → 设置中填写:
-   - `public_host`:访问地址中展示给用户的主机名。
-   - `subdomain_host`:如 `demo.example.com`,应用即可使用 `<名字>.demo.example.com`。
-   - `vhost_http_bind` / `vhost_https_bind`:如 `:80` / `:443`(留空关闭该入口)。
-3. 设置修改立即生效,并写回配置文件。
+1. 将测试域名解析到服务端。使用独立的 HTTP(S) 监听端口，或在已有 HTTPS 反向代理后部署并保留原始 Host。
+2. 配置网站的 [HTTP 应用](publish-apps.zh-CN.md)。使用自定义域名即可。若使用自动子域名，还需设置 `subdomain_host` 和相应的 DNS 记录。
+3. 使用内置 TLS 终止时，设置 `vhost_https_bind`。可同时提供 `vhost_tls_cert` 和 `vhost_tls_key`，或设置 `acme_email` 启用 ACME。服务端优先尝试本地证书文件。ACME 缓存位于 `data_dir/acme-cache`。提前规划 80 和 443 端口的公网验证路径，分别验证实际签发和续期。
+4. 在浏览器检查证书链与域名。没有可用的公信证书配置时，服务端可能回落到设备证书，浏览器会警告。网站证书续期与设备绑定时固定的控制证书相互独立。
 
-当前 HTTPS 入口使用服务端自签证书(设备端通过指纹锁定不受影响);浏览器访问会出现证书告警。ACME 自动证书在路线图中。若今天就需要受信任的 HTTPS,可在自有反向代理上终止 TLS 后转发到 HTTP vhost 端口。
+仅使用空闲的监听端口。更改网站监听配置可能中断现有请求。所需端口已有其他服务占用时，请换用独立测试主机。
 
-## 5. 备份与迁移
+## 备份与升级
 
-- 数据都在 `data_dir`(默认 `/var/lib/frphk`):SQLite 数据库 + 服务端证书。备份该目录即可。
-- 控制台提供脱敏备份导出(不含任何密钥);由于设备密钥保存在设备本地,恢复到全新服务器后设备需要重新绑定。
-- 升级:替换二进制并重启服务。配置与数据库版本自动迁移;不支持跨数据库版本的降级。
+安排维护窗口暂停服务，妥善保存 TOML 文件、整个 `data_dir` 和外部证书文件的副本。SQLite 如有附属文件也应一并保存。控制台导出的脱敏 JSON 仅包含部分应用定义，无法恢复设备身份或完整的服务端状态。
 
-## 6. 升级与卸载
-
-```sh
-sudo frphk-server service stop
-sudo install -m0755 frphk-server-new /usr/local/bin/frphk-server
-sudo frphk-server service start
-
-# 完整卸载(移除服务与二进制;保留你的数据目录)
-sudo frphk-server service uninstall
-sudo rm /usr/local/bin/frphk-server
-sudo rm -rf /etc/frphk /var/lib/frphk   # 确认不要数据了再执行
-```
-
-卸载服务端不会触碰任何设备:它们只会离线,重新部署服务端后自动恢复连接。
+替换二进制并重启，核对已固定的服务端指纹、设备在线状态，并为每种路由发起一次实际请求。请同时保留旧二进制及其配套备份。数据库迁移后可能无法只回滚二进制。`memory_limit_mb` 按 MiB 设置 Go 运行时软上限，进程实际 RSS 需单独测量。

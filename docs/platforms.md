@@ -1,87 +1,49 @@
-# Platform support matrix
+# Platform and verification matrix
 
-Status labels used below — be precise, this file exists to prevent
-overclaiming:
+[简体中文](platforms.zh-CN.md) · [Overview](../README.md) · [Server deployment](deploy-server.md) · [Mobile clients](mobile.md)
 
-- **verified**: exercised on real hardware/OS by the maintainers, core
-  features exercised.
-- **automated**: covered by CI (cross-compilation and/or automated
-  tests). Compilation is *not* functional verification.
-- **experimental**: builds and basic function confirmed, expect rough
-  edges.
-- **compiles**: cross-compiles from CI; no functional testing yet.
-- **planned**: intended, not implemented.
+## Build targets for v0.2.0-alpha.1
 
-Last updated: 2026-12-13, v0.1.0-alpha.
+The [release script](../scripts/build-release.sh) targets **20 OS and CPU combinations**. Each archive includes a server and a client. The storage column refers to the server. Building an archive alone says nothing about service startup, forwarding, drivers or TUN permissions on that OS.
 
-## Server (frphk-server)
-
-| OS | Arch | Storage backend | Status |
+| OS | SQLite | JSON file store | Runtime evidence |
 | --- | --- | --- | --- |
-| Linux | amd64 | SQLite | automated (build+tests), core verified on dev Linux |
-| Linux | 386 | SQLite | compiles |
-| Linux | arm (v6/v7) | SQLite | compiles |
-| Linux | arm64 | SQLite | compiles |
-| Linux | riscv64 | SQLite | compiles |
-| Linux | loong64 | SQLite | compiles |
-| Linux | mips / mipsle / mips64 / mips64le | file (`frphk_nosqlite`) | compiles; functionally intended for low-end routers |
-| Windows | amd64 / 386 / arm64 | SQLite | compiles; service install needs Administrator |
-| macOS | amd64 / arm64 | SQLite | compiles |
-| FreeBSD | amd64 | SQLite | compiles |
-| FreeBSD | 386 / arm64 | file | compiles |
-| OpenBSD | amd64 | file | compiles |
-| OpenBSD | arm64 | SQLite | compiles |
+| Linux | `amd64` | — | Field checks for TCP, UDP, HTTP, private access, [one mesh relay transfer](mesh.md) and [Chrome direct downloads](smart-direct.md) |
+| Linux | `386`, `armv7`, `arm64`, `riscv64`, `loong64` | `mips`, `mipsle`, `mips64`, `mips64le` | Build targets only |
+| Windows | `amd64`, `386`, `arm64` | — | Build targets only |
+| macOS (`darwin`) | `amd64`, `arm64` | — | Build targets only |
+| FreeBSD | `amd64` | `386`, `arm64` | Build targets only |
+| OpenBSD | `arm64` | `amd64` | Build targets only |
 
-Notes:
+The builds use `CGO_ENABLED=0`. The `armv7` archive uses `GOARCH=arm GOARM=7`. The JSON backend is selected with `-tags frphk_nosqlite`. Keep the backend consistent during upgrades. Switching binaries does not convert an existing database.
 
-- The server is meant for machines you keep running; the maintainers
-  run it on Linux amd64. Treat other server targets as compiles-only
-  until verified columns change.
-- Architectures without a SQLite port use the atomic JSON file store.
-  The `Store` interface, tests and behavior are shared; only the
-  durability tooling (WAL) differs.
+- **OpenWrt and NAS devices** need a compatible Linux ABI, CPU variants and operating environment. Check endianness, floating-point support, startup mechanism, storage and available RAM on the actual device. The script produces no dedicated firmware package.
+- **Native services** have code for systemd, Windows SCM, launchd and BSD rc.d. Verify installation, restart, permissions, paths and removal on the target system separately.
+- **Mesh** depends on a working TUN driver and network privileges. Each system needs its own [mesh test](mesh.md). The archives do not bundle third-party TUN drivers.
+- **IPv6** has no real-network verification. The mesh allocator supports IPv4. [Mobile clients](mobile.md) have a separate build and verification matrix. The Android test APK is outside these 20 release targets.
 
-## Client (frphk-client)
+## Reproduce a build
 
-| OS | Arch | Status |
-| --- | --- | --- |
-| Linux | amd64 | verified (developed and e2e-tested here) |
-| Linux | 386 / arm / arm64 / riscv64 / loong64 | automated builds |
-| Linux | mips* | automated builds (file-store servers only; clients do not use the store) |
-| Windows | amd64 / 386 / arm64 | compiles; service management implemented via SCM, not yet exercised on real Windows |
-| macOS | amd64 / arm64 | compiles; launchd plist implemented, not yet exercised on real macOS |
-| FreeBSD / OpenBSD | see server table | compiles; rc.d script implemented |
-| Android | arm64 | compiles as a Go library target only; APK wrapper: planned |
-| iOS / iPadOS | — | planned (NetworkExtension feasibility study) |
+From a clean source checkout on Linux, use Go 1.26.4, Make, Bash, tar, gzip, zip and sha256sum. The embedded console is included. After source changes to the UI, run `make console` with Node.js and npm before building. Start packaging with a clean `dist/` directory.
 
-## Feature / capability matrix
+```sh
+make release VERSION=v0.2.0-alpha.1
+(cd dist && sha256sum -c checksums.txt)
+```
 
-| Capability | TCP | UDP | HTTP | TLS passthrough | Private access |
-| --- | --- | --- | --- | --- | --- |
-| Linux client | ✅ e2e | ✅ e2e | ✅ e2e | implemented | ✅ e2e |
-| Other clients | same code path; differences are limited to service management | | | | |
+The full run writes `dist/frphk-<os>-<arch>.tar.gz`, additional Windows ZIP files and `dist/checksums.txt`. For a single build, use `TARGET=linux/arm64 COMPILE_ONLY=1 make release VERSION=v0.2.0-alpha.1`. This skips archives and the full checksum manifest. The local command does not publish anything.
 
-| Capability | Status |
-| --- | --- |
-| Virtual networks (异地组网), TUN, virtual IPs, subnet routes | 🚧 planned (schema + roadmap only) |
-| P2P direct connections, NAT traversal | 🚧 planned |
-| QUIC / KCP / WebSocket transports | 🚧 planned (TCP+TLS is the only transport today) |
-| ACME automatic HTTPS | 🚧 planned; HTTPS vhost serves the self-signed cert today |
-| SNI-multiplexed passthrough on one port | 🚧 planned (passthrough needs a dedicated port today) |
-| Client auto-update | 🚧 planned |
-| Windows MSI installer | 🚧 planned (portable archives ship today) |
-| OpenWrt .ipk packages | 🚧 planned (tarball + rc.d/systemd works today) |
+## Verify a target
 
-## Honest limitations (v0.1 alpha)
+1. Record the OS, CPU, build version and backend. Start a clean instance. Complete setup and [enroll a device](enroll-devices.md).
+2. Test a TCP stream in both directions, a UDP round trip, HTTP Host routing, a private entry and device revocation. Compare file digests. Restart and check whether configuration and device identity survive.
+3. Test optional QUIC, TUN and [browser direct](smart-direct.md) separately. Record the actual route, fallback behavior, permissions and duration. Keep loopback, controlled LAN and public-network results separate.
 
-- Real-hardware verification is currently limited to Linux; every other
-  platform row says exactly how much attention it got.
-- Half-close semantics: when one direction of a forwarded connection
-  closes, both sides close once data drains (same practical behavior as
-  the reference projects' mux layers; exotic protocols relying on
-  long-lived half-open sockets are untested).
-- UDP forwarding is per-peer-session and drops packets rather than
-  buffering unboundedly under pressure (documented UDP semantics).
-- The console assumes direct access to the configured web port; a
-  reverse proxy in front of it must preserve the `Host` header and pass
-  through the CSRF header.
+On a development host the following commands exercise the default and JSON backends and the local relay and peer tests. The opt-in browser test has [additional requirements](smart-direct.md).
+
+```sh
+go test ./... -count=1 -timeout 180s
+go test -tags frphk_nosqlite ./... -count=1 -timeout 180s
+go test ./client -run '^TestMeshRelayConcurrentBulk$' -count=1
+go test ./internal/punch -run '^TestBulkStreamDirect$' -count=1
+```

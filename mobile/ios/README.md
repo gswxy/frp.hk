@@ -4,7 +4,18 @@
 
 **Experimental source for arm64 devices, iOS 16 and later.** The host uses SwiftUI, with English and Simplified Chinese text. An embedded [Packet Tunnel Provider](https://developer.apple.com/documentation/networkextension/nepackettunnelprovider) handles IP packets through Apple's [packet flow](https://developer.apple.com/documentation/networkextension/nepackettunnelflow). The provider uses the [Go mobile core](../core) for pinned enrollment state, mesh membership and relay traffic.
 
-Linux checks covered the Objective-C binding declarations, Swift syntax, shell syntax, project specification and entitlement file structure. The Xcode build, Swift route test executable, entitlement provisioning, device installation and actual tunnel behavior still need a Mac and a signed physical-device test. No signed IPA is provided.
+On Linux, Swift 6.1.3 parsed all six Swift files, compiled the shared route policy and ran its checks successfully. The Objective-C bindings were generated and the shell, project specification and entitlement file syntax checked. The Xcode build, provisioning, device installation and actual tunnel behavior still need a Mac and a signed physical-device test. No signed IPA is provided.
+
+## Check route selection independently
+
+With Swift and Foundation installed, run this from the repository root on Linux or macOS. It checks the CIDR, peer list and packet directions without creating a VPN.
+
+```sh
+temp=$(mktemp -d) &&
+  swiftc -swift-version 5 mobile/ios/Shared/MeshPolicy.swift mobile/ios/Tests/main.swift \
+    -o "$temp/check-routes" &&
+  "$temp/check-routes"
+```
 
 ## Generate and build on macOS
 

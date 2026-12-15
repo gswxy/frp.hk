@@ -1,103 +1,42 @@
 # Security model
 
-This document states FRP.HK's trust boundaries and the mechanisms that
-enforce them, as implemented in v0.1-alpha. Items marked *planned* are
-not claims.
+[简体中文](security.zh-CN.md) · [Overview](../README.md) · [Report a vulnerability](../SECURITY.md)
 
-## Actors and trust boundaries
+FRP.HK assumes a trusted server operator and devices you administer. The administrator can change what services each device exposes, including services reachable only from that device. Run clients with the least network and OS privileges their tasks require. Keep authentication on the applications themselves.
 
-```
- Internet visitor ──── public ports/vhost ────▶ SERVER ◀──── TLS control ──── DEVICES
-                                              (your box)      data streams
-```
+## Administrator access
 
-- **Server**: runs where you decide. Holds device public keys, app
-  config, hashed secrets. If an attacker fully compromises the server
-  OS, they control everything the server controls (standard for
-  self-hosted infrastructure); the design goal is that no lesser
-  compromise should suffice.
-- **Device (client)**: holds only its own identity key and its
-  last-known-good config. Compromising one device must not grant
-  access to others.
-- **Console admin**: password gate to full configuration control.
+- The console and API share an HTTP listener. New configurations use `127.0.0.1:7400` by default. Check existing `web_bind` settings before upgrading. Use a [private tunnel](deploy-server.md) for remote administration. Keep this listener separate from website traffic.
+- First setup uses a code from the server log. Protect the log and choose a unique administrator password. The server stores an Argon2id password hash and rate-limits setup and login. When traffic arrives through a proxy, multiple users may share the same observed IP address.
+- The browser gets a 12-hour `HttpOnly`, `SameSite=Strict` session cookie. The server stores its SHA-256 hash. The `Secure` flag depends on TLS at the application. A proxy that terminates TLS should enforce secure cookies itself and preserve the expected host.
+- Authenticated changes require `X-FRPHK-Requested-By: console`. The server also checks the Origin host and port when supplied. These checks do not protect a compromised browser or a stolen session.
 
-## Authentication
+## Device identity and recovery
 
-- **Device → server**: the device presents its ID and signs a fresh
-  32-byte server nonce with its ed25519 key (context-prefixed to make
-  signatures protocol-bound; nonce ≥16 bytes enforced). Private keys
-  are generated on the device and never transmitted.
-- **Enrollment**: only via one-time tokens (32 bytes of CSPRNG, shown
-  once, stored SHA-256-hashed, 15-minute TTL, single-use enforced with
-  an atomic compare-and-consume, revocable).
-- **Server → device**: clients pin the SHA-256 fingerprint of the
-  server certificate learned at enrollment. TLS (1.2 floor, 1.3
-  negotiated) fails hard on mismatch — no public CA dependency, no
-  silent trust. Supplying the fingerprint at enrollment time (the
-  console shows it next to the token) closes the last MITM window.
-- **Console admin**: argon2id (64 MiB, t=1, p=4) password hash; login
-  rate-limited per IP; sessions are 256-bit random tokens, stored
-  hashed, HttpOnly + SameSite=Strict cookies, 12h sliding expiry,
-  Secure flag when served over TLS.
+1. Obtain the SHA-256 fingerprint of the server's control certificate over a trusted channel. Supply it to [enrollment](enroll-devices.md). Without this initial pin, the client trusts the first certificate it sees. A later mismatch stops the connection.
+2. An enrollment token lasts 15 minutes and can be used once. The server stores its hash. The device generates an Ed25519 key pair locally and signs a fresh challenge on reconnect. The server verifies the signature with the enrolled public key.
+3. Protect `device.key`, cached configuration and server data as secrets. Keep backups private, including the server's TLS key and any ACME cache. The redacted console export is only an inventory of selected configuration.
+4. If a device is lost, revoke it, review its apps, visitors and routes, check for surviving direct or application sessions and rotate affected credentials. Use a fresh identity for its replacement. For a legitimate server certificate change, verify the new fingerprint independently before updating device trust.
 
-## Authorization and isolation
+## Who can read the traffic?
 
-- Default deny: a device can only affect the applications assigned to
-  it; a visitor can only reach its configured target; revoked devices
-  fail authentication and have live sessions dropped within seconds.
-- Public listeners are registered per application with conflict
-  checks; one application's failure does not affect others (single
-  connection failures never crash the engine).
-- Admin console is a separate port from business traffic; mutating API
-  calls require the CSRF custom header and same-origin checks;
-  response headers are hardened (nosniff, DENY framing, restrictive
-  CSP, no referrer).
+| Path | Trust boundary |
+| --- | --- |
+| Public TCP / UDP | The public listener accepts traffic from reachable hosts. Transport protection between device and server covers only that hop |
+| Website | The HTTP proxy, including built-in HTTPS termination, handles plaintext requests and responses. A dedicated `tls` app can pass encrypted traffic to the origin |
+| [Private entry](private-access.md) | The app secret authorizes entry creation. Local processes that can reach the resulting listener can use it. Prefer loopback |
+| Device relay | TLS protects each control hop. The relay can read unencrypted application payloads. Use end-to-end application encryption when required |
+| Direct device path | QUIC peers check the device keys supplied through the trusted server. Peers can learn each other's network addresses |
+| [Virtual network](mesh.md) | Participating devices have network access subject to local policy. IPv4 ACLs allow by default and matching denies win. Keep host firewall rules in place |
 
-## Data protection
+## Browser direct downloads
 
-- Control channel and forwarded traffic travel inside TLS; UDP
-  datagrams are length-framed inside the same channel.
-- Secrets at rest: access secrets, enrollment tokens and console
-  sessions are stored hashed. Plaintext secrets are shown exactly
-  once at creation. Backups exported via the API are redacted.
-- Device config caches on disk (client) contain no credentials beyond
-  what the control plane already enforces; file mode 0600.
+[Smart direct](smart-direct.md) is opt-in and experimental. Only use a dedicated public, read-only origin. A browser can learn the provider's network addresses during negotiation. Access checks performed only by a front-end proxy may be absent on the direct path. If that exposure is unacceptable, disable smart direct or set `p2p_hide_origin = true` on the app.
 
-## Resource enforcement
+The server binds each negotiation token to the session, app, host, observed source IP and a 90-second expiry. It passes the selected device the token's SHA-256 digest, host and expiry over its authenticated control link. The HMAC signing key stays on the server. The browser presents its token over the data channel. The provider also closes the channel at the session deadline, which can interrupt a transfer and trigger HTTP fallback.
 
-- Bandwidth limits and port allocation are enforced **server-side**;
-  clients cannot opt out. Counters are atomic and never block the
-  data path. Listeners, sessions and buffers are bounded; per-UDP-peer
-  sessions idle out after 90s; reconnect storms face jittered
-  exponential backoff on clients and per-IP rate limits on the API.
+The provider checks public asset GETs and limits response size and concurrency. The browser compares the received bytes with a SHA-256 digest from that same provider. To authenticate software downloads, verify a separately trusted publisher signature. Upgrade the server and client together and reload the site after changes.
 
-## Supply chain and operations
+## Operational limits
 
-- No telemetry, no phone-home: deployed software never contacts
-  frp.hk or any third party. (Downloads are manual/scripted from
-  GitHub Releases by the operator.)
-- Release artifacts ship SHA-256 checksum files; minisign signatures
-  are generated when signing keys are configured in CI, and the
-  release notes say so honestly when they are not.
-- Dependency policy: minimal, Apache/BSD/MIT-licensed only, pinned via
-  go.sum, reviewed in NOTICE. `golang.org/x/crypto` provides argon2id;
-  `crypto/ed25519`, `crypto/tls` and `crypto/ecdsa` are stdlib.
-
-## Planned (not implemented — do not assume)
-
-- End-to-end encryption between visitor and provider devices.
-- Mesh virtual networks with per-network keys and revocation.
-- ACME automatic HTTPS on the server front door.
-- Client auto-update with signature verification.
-- Per-device/aggregate bandwidth quotas and fair scheduling.
-- Formal protocol fuzzing in CI (manual malformed-frame tests exist).
-
-## Known limitations in v0.1-alpha
-
-- The console over plain HTTP is protected against CSRF and replay of
-  credentials, but passwords/tokens on that hop are only as safe as
-  the network path; prefer TLS termination or SSH tunnels for remote
-  administration.
-- STCP relay traffic is visible to the server (see private-access.md).
-- The threat model assumes a single trusted administrator; multi-user
-  member roles are not implemented yet.
+Use firewall rules to restrict each published port. The optional STUN responder answers unauthenticated UDP requests. Review its exposure and disable unused listeners. ACME, when enabled, contacts an external certificate authority. Bandwidth controls vary by [application path](publish-apps.md). Use a separate network policy for aggregate quotas. Redact tokens, private keys, session cookies, SDP and device details before sharing diagnostics.

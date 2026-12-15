@@ -22,21 +22,6 @@ advisory after a fix ships.
 
 ## Security model summary / 安全模型概要
 
-- Device identity: each device holds an ed25519 keypair generated on the
-  device; the server authenticates devices by signing a fresh nonce.
-- Server authentication: clients pin the SHA-256 fingerprint of the
-  server certificate at enrollment; TLS connections fail hard on
-  mismatch. Supplying the fingerprint explicitly at enrollment (the
-  console shows it) is strongly recommended.
-- Control plane: TLS 1.2+ (1.3 negotiated), single multiplexed channel.
-- Admin console: argon2id password hashing, rate-limited login,
-  SameSite=Strict session cookies stored hashed server-side, CSRF
-  protection via a custom header, hardened response headers.
-- Secrets: enrollment tokens, console sessions and access secrets are
-  stored only as hashes; plaintext secrets are shown exactly once.
-- Enforcement: bandwidth limits and port allocation are enforced on the
-  server, independent of client behavior.
-- Telemetry: none. The server and client never contact frp.hk or any
-  third-party service.
+Use a trusted server and verify its certificate fingerprint when enrolling each device. The device signs a fresh challenge with its local Ed25519 key. Restrict access to the console, private entry ports, device keys and server backups. Relays can read unencrypted application data. Direct paths can disclose network addresses to peers. Read the [security model](docs/security.md) before exposing a service or enabling experimental features.
 
-See docs/security.md for the full threat model.
+使用可信的服务端，绑定每台设备时核实服务端证书指纹。设备通过本地 Ed25519 密钥对新的挑战值签名。请限制对控制台、私密入口端口、设备密钥及服务端备份的访问。中继可以读取未加密的应用数据，直连可能向对端披露网络地址。发布服务或启用实验功能前，请阅读[安全模型](docs/security.zh-CN.md)。

@@ -1,65 +1,36 @@
-# Publishing applications (发布应用)
+# Publish an application
 
-"Publishing" makes a service that runs on one of your devices reachable
-through your server. The console calls these **已发布的应用 / published
-applications**; you never need to know the words tunnel, proxy or
-mapping.
+[简体中文](publish-apps.zh-CN.md) · [Enroll a device](enroll-devices.md) · [Smart direct](smart-direct.md)
 
-## The three questions the console asks
+Start the local service first. From the device that runs `frphk-client`, confirm that the address and port actually respond. Then choose **New app** in the console, select that device, and enter its local service address. Use `host:port`, such as `127.0.0.1:8080`.
 
-1. **Where does the application run?** (device + local address, e.g.
-   `127.0.0.1:25565`)
-2. **How should the internet reach it?**
-   - *Public port* — a TCP/UDP port on your server (games, SSH, RDP...)
-   - *Domain* — an HTTP hostname through the server's web front door
-   - *Private* — only people/devices you invite (see
-     [private-access.md](private-access.md))
-3. **Anything to limit?** (optional: bandwidth cap, health check)
+## Select an endpoint
 
-The console auto-assigns a public port from the configured range when
-you don't pick one; ports are checked for conflicts server-side.
-
-## Kinds (what the server does for each)
-
-| Kind | Use for | Public endpoint |
+| Kind | Public endpoint | Use |
 | --- | --- | --- |
-| `tcp` | Anything connection-based (Minecraft, SSH, RDP, databases) | `server:port` |
-| `udp` | Datagram services (game servers, voice) | `server:port` |
-| `http` | Websites, dashboards, anything HTTP(S) at the app | `http(s)://your.domain` routed by Host; visitor IP preserved via `X-Forwarded-For` |
-| `tls` | TLS services you don't want terminated (passthrough) | dedicated `server:port` |
-| `stcp` | Invite-only services | no public endpoint; reached via a visitor |
+| `tcp` | Dedicated TCP port | Stream services. Use application authentication for sensitive services |
+| `udp` | Dedicated UDP port | Datagram services. A full per-peer queue drops packets |
+| `http` | Shared HTTP(S) listener selected by the Host header | Website with a plain HTTP origin. The server can terminate HTTPS |
+| `tls` | Dedicated TCP port | TLS passthrough to a service that owns its certificate |
+| `stcp` | No public listener | [Private TCP entry](private-access.md) on another enrolled device |
 
-## Application status — what the console really shows
+Leave the public port empty to request automatic allocation. The allocator uses the configured range. Check the actual listener and firewall after saving. A port already in use by an unrelated process can still fail to bind.
 
-| State | Meaning |
-| --- | --- |
-| 设备离线 / Device offline | the device has no live control connection |
-| 配置未生效 / Config syncing | server pushed a change; device hasn't acknowledged yet |
-| 运行中 / Running | forwarding active **and** the latest local health check succeeded |
-| 本地应用无响应 / Local app not answering | forwarding is up but the application itself doesn't answer the health probe — look at your device, not the server |
-| 已暂停 / Paused | disabled; public port closed |
-| 错误 / Error | client reported a failure; details expand |
+## Use a domain
 
-These are measured facts (health checks dial the local application on
-a schedule), not optimistic guesses.
+- Enter a full hostname such as `files.example.com`, or a single subdomain label such as `files` when `subdomain_host` is configured. Direct the corresponding DNS record to the server.
+- Enter only hostnames in **Custom domains**. Omit schemes, ports, paths and wildcard prefixes. Mixed case and one trailing root dot are normalized. Bare `localhost` and double trailing dots are rejected. Use `app.localhost` for a local browser test with a loopback listener.
+- Create, edit and enable all validate the resulting app before saving. A rejected edit returns HTTP 400 with `config.invalid` and leaves the previous configuration in place. If an existing database contains an invalid app, the server skips it and reports the reason. Other valid apps keep receiving configuration.
+- When using a nonstandard front-door port, include it explicitly in the URL. Confirm the Host route before attempting ACME or smart direct.
 
-## Health checks
+```sh
+curl --fail --show-error -H 'Host: demo.example.com' http://127.0.0.1:8088/
+```
 
-Enabled by default for new apps (interval 30s). The client dials the
-local address; results are reported to the server and drive the status
-above. Disable for apps that don't accept bare TCP probes (rare; e.g.
-UDP-only services currently rely on traffic-based state).
+## Read status in context
 
-## Bandwidth limits
+**Device offline** means there is no live control session. **Config applying** means the acknowledged version is behind. **App error** has details in the expanded row. Repair the invalid fields, save, and retry with the affected app's URL or port.
 
-Optional per-connection cap in Mbps, **enforced on the server** — a
-misbehaving client cannot bypass it. Use it to keep a big file transfer
-from crowding out a game server on the same box. Per-device and
-aggregate limits are on the roadmap.
+A local health check uses TCP, normally every 30 seconds. It tests whether a connection opens, without checking application content. A UDP-only service needs a protocol-specific test. If the health check is off or has yet to run, confirm service availability with an actual request.
 
-## Common templates
-
-The console ships with port templates for common services (Minecraft
-25565/TCP, Terraria 7777/TCP, web 80/HTTP, RDP 3389/TCP, SSH 22/TCP,
-local AI services) — always verify against the actual service
-configuration; templates are convenience defaults, not gospel.
+Clear the bandwidth field in the console or set `max_mbps` to zero via the app API to disable rate limiting. For a positive value the server limits public TCP and TLS traffic and each HTTP stream. The provider limits each smart-direct download. UDP has no equivalent cap. Use host or network policy for an aggregate quota across devices, protocols or parallel downloads.
