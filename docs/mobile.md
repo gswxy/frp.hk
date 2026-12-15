@@ -8,8 +8,8 @@ The mobile client joins a private IPv4 mesh over the server relay. The phone nee
 
 | Platform | Implementation | Verification boundary |
 | --- | --- | --- |
-| [Android](../mobile/android) | Java app, `VpnService` and a JNI bridge to Go | ARM64 and x86_64 test APKs were signed with a local key and [published](https://github.com/gswxy/frp.hk/releases/tag/v0.2.0-alpha.1). Physical-device operation remains unverified |
-| [iOS and iPadOS](../mobile/ios/README.md) | SwiftUI app and Packet Tunnel extension, generated Xcode project | Objective-C bindings generated on Linux. Swift 6.1.3 compiled and passed the route tests. Xcode build, signing and physical-device operation remain unverified |
+| [Android](../mobile/android) | Java app, `VpnService` and a JNI bridge to Go | ARM64 and x86_64 test APKs were signed with a local key and [published](https://github.com/gswxy/frp.hk/releases/tag/v0.2.0-alpha.1). [Android 15 x86_64 emulator](https://github.com/gswxy/frp.hk/actions/runs/49437360988) installed the CI build and opened enrollment. Device VPN tests pending |
+| [iOS and iPadOS](../mobile/ios/README.md) | SwiftUI app and Packet Tunnel extension, generated Xcode project | Objective-C bindings generated on Linux. Swift 6.1.3 compiled and passed the route tests. [Unsigned app and extension built with Xcode](https://github.com/gswxy/frp.hk/actions/runs/49436796623). Signing and physical-device operation remain unverified |
 | [HarmonyOS](../mobile/harmony) | Stage project sources, ArkTS VPN extension and native bridge | Linux host tests passed for the bridge, packet pump and route policy. SDK build, signing and device tests pending |
 
 These clients are separate from desktop release archives. Use test devices and non-sensitive traffic. This alpha has no store distribution.

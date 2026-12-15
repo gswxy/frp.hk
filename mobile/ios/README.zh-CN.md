@@ -4,7 +4,7 @@
 
 **面向 iOS 16 及以上 arm64 真机的实验性源码。** 主应用使用 SwiftUI，提供简体中文与英文界面。内嵌的 [Packet Tunnel Provider](https://developer.apple.com/documentation/networkextension/nepackettunnelprovider) 通过 Apple 的[数据包接口](https://developer.apple.com/documentation/networkextension/nepackettunnelflow)收发 IP 数据包。扩展使用 [Go 移动核心](../core)读取已固定指纹的绑定状态，处理虚拟网络成员与中继流量。
 
-在 Linux 上，Swift 6.1.3 已解析全部 6 个 Swift 文件，编译共享路由策略并成功运行其测试。另已生成 Objective-C 绑定，检查 Shell、工程描述和权限文件语法。Xcode 构建、开发者权限配置、真机安装和实际隧道行为仍需在 Mac 与已签名真机上验证。当前不提供已签名的 IPA。
+在 Linux 上，Swift 6.1.3 已解析全部 6 个 Swift 文件，编译共享路由策略并成功运行其测试。另已生成 Objective-C 绑定，检查 Shell、工程描述和权限文件语法。[macOS 上的 Xcode 构建](https://github.com/gswxy/frp.hk/actions/runs/49436796623)已编译并链接未签名的主应用和扩展。开发者权限、签名安装和真机隧道行为仍待验证。当前不提供已签名的 IPA。
 
 ## 单独检查路由选择
 
