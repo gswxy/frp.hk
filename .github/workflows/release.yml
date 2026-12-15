@@ -56,7 +56,17 @@ jobs:
             echo "MINISIGN_SECRET_KEY not configured; release is checksum-only (stated honestly in release notes)"
           fi
 
+      - name: Check for an existing publication
+        id: published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false) | .tag_name')
+          if grep -Fxq -- "$VERSION" <<< "$existing"; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+
       - name: Create unpublished GitHub release
+        if: steps.published.outputs.skip != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.VERSION }}
