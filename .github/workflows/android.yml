@@ -28,9 +28,14 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           sdkmanager 'system-images;android-35;default;x86_64' 'platforms;android-35' 'build-tools;35.0.0'
           test -x "$ANDROID_HOME/emulator/emulator" || sdkmanager 'emulator'
-          echo no | avdmanager create avd --force --name Mesh --package 'system-images;android-35;default;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          avdmanager create avd --force --name Mesh --device pixel_6 --path "$ANDROID_AVD_HOME/Mesh.avd" --package 'system-images;android-35;default;x86_64' <<<no
+          test -s "$ANDROID_AVD_HOME/Mesh.avd/config.ini"
+          printf 'avd.ini.encoding=UTF-8\npath=%s/Mesh.avd\ntarget=android-35\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/Mesh.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx Mesh
           if [[ ! -w /dev/kvm ]]; then sudo chown "$USER" /dev/kvm; fi
-          "$ANDROID_HOME/emulator/emulator" @Mesh -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader >"$RUNNER_TEMP/boot.log" 2>&1 &
       - name: Build a local x86_64 test APK
         run: |
           export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
@@ -46,6 +51,11 @@ jobs:
           "$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP/app.apk"
       - name: Install and validate the enrollment screen
         run: |
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd Mesh -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader -no-metrics >"$RUNNER_TEMP/boot.log" 2>&1 &
+          pid=$!
+          sleep 5
+          kill -0 "$pid" || { tail -50 "$RUNNER_TEMP/boot.log"; exit 1; }
           timeout 180 adb wait-for-device || { tail -40 "$RUNNER_TEMP/boot.log"; exit 1; }
           timeout 180 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
           adb install "$RUNNER_TEMP/app.apk"

@@ -36,3 +36,11 @@ jobs:
           app="$RUNNER_TEMP/ios/Build/Products/Release-iphoneos/FRPHK.app"
           test -x "$app/FRPHK"
           test -x "$app/PlugIns/Tunnel.appex/Tunnel"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/FRPHK-unsigned.app.zip"
+      - name: Retain the unsigned Xcode output for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-app
+          path: ${{ runner.temp }}/FRPHK-unsigned.app.zip
+          if-no-files-found: error
+          retention-days: 7
