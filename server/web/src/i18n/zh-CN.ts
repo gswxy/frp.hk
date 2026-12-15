@@ -208,6 +208,7 @@ export const zhCN = {
     advRemotePort: '公网端口',
     advRemotePortHint: '留空则自动分配可用端口',
     advBandwidth: '带宽上限(Mbps)',
+    validationBandwidth: '请填写 0 到 1,000,000 之间的整数，单位为 Mbps',
     advBandwidthHint: '留空表示不限制',
     advHealth: '健康检查',
     advHealthHint: '定期探测本地应用,无响应时暂停对外转发',
@@ -243,6 +244,7 @@ export const zhCN = {
     editHint: '修改后配置会自动推送到设备。',
   },
   visitorForm: {
+    secretLabel: '创建应用时显示的访问密钥',
     title: '新建私密访问',
     subtitle: '在本机开启一个入口,即可访问目标设备上「仅限受邀」的应用。',
     deviceLabel: '所在设备',

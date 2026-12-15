@@ -158,6 +158,7 @@ export const apiDeleteApp = (id: string) =>
 // ---- visitors ----------------------------------------------------------------
 
 export interface VisitorCreatePayload {
+  secret: string
   device_id: string
   name: string
   target_device_id: string

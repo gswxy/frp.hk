@@ -1,12 +1,12 @@
 package server
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -30,6 +30,7 @@ type WebAccel struct {
 	srv *Server
 	log *slog.Logger
 
+	key      [32]byte
 	mu       sync.Mutex
 	sessions map[string]*webSession
 
@@ -39,183 +40,138 @@ type WebAccel struct {
 
 // webSession is one browser direct-connection negotiation.
 type webSession struct {
-	id        string
-	appID     string
-	deviceID  string
-	created   time.Time
-	expires   time.Time
-	offer     json.RawMessage
-	answer    json.RawMessage
-	answerErr string
-	answered  chan struct{}
-	ip        string
-	delivered bool
+	appID, deviceID, host, ip string
+	expires                   time.Time
+	offered, waiting, done    bool
+	answer, answerErr         string
+	answered                  chan struct{}
+	proof                     [32]byte
 }
 
-// webSessionTTL bounds the whole negotiation; browsers that never finish
-// ICE fall back to normal HTTP long before this.
+// Sessions are short lived and never carry the server signing key to a device.
 const webSessionTTL = 90 * time.Second
+const maxWebSessions = 1024
 
-// NewWebAccel creates the accelerator.
 func NewWebAccel(s *Server) *WebAccel {
-	w := &WebAccel{srv: s, log: s.log, sessions: map[string]*webSession{}}
-	go w.janitor()
+	w := &WebAccel{srv: s, log: s.log, sessions: make(map[string]*webSession)}
+	rand.Read(w.key[:])
 	return w
 }
 
-func (w *WebAccel) janitor() {
-	for {
-		time.Sleep(time.Minute)
-		w.mu.Lock()
-		for id, s := range w.sessions {
-			if time.Now().After(s.expires.Add(time.Minute)) {
-				delete(w.sessions, id)
-			}
-		}
-		w.mu.Unlock()
-	}
-}
-
-// p2pKey returns (creating if needed) the server-wide HMAC key used for
-// web session tokens. It is distributed to devices inside their encrypted
-// config documents and never appears in any public response.
-func (w *WebAccel) p2pKey() ([]byte, error) {
-	raw, err := w.srv.st.Setting("web_p2p_key")
-	if errors.Is(err, store.ErrNotFound) {
-		key := make([]byte, 32)
-		if _, err := rand.Read(key); err != nil {
-			return nil, err
-		}
-		raw = base64.RawStdEncoding.EncodeToString(key)
-		if err := w.srv.st.SetSetting("web_p2p_key", raw); err != nil {
-			return nil, err
-		}
-	} else if err != nil {
-		return nil, err
-	}
-	return base64.RawStdEncoding.DecodeString(raw)
-}
-
-// NewSession issues a direct-connection session for one app. The token
-// authenticates the browser to the PROVIDER device (which verifies the
-// HMAC locally), so the server never needs to see any accelerated byte.
+// NewSession binds a short-lived token to one browser, host and application.
+// Only its digest crosses the authenticated control link to the provider.
 func (w *WebAccel) NewSession(app *store.App, r *http.Request) (sid, token string, err error) {
-	key, err := w.p2pKey()
-	if err != nil {
-		return "", "", err
+	now := time.Now()
+	s := &webSession{appID: app.ID, deviceID: app.DeviceID, host: strings.ToLower(r.Host), ip: clientIP(r), expires: now.Add(webSessionTTL), answered: make(chan struct{})}
+	sid = "ws-" + util.RandomID(16)
+	mac := hmac.New(sha256.New, w.key[:])
+	for _, field := range []string{sid, s.appID, s.host, s.ip} {
+		mac.Write([]byte(field))
+		mac.Write([]byte{0})
 	}
-	sid = "ws-" + util.RandomID(12)
-	exp := time.Now().Add(webSessionTTL).Unix()
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(sid))
-	mac.Write([]byte(app.ID))
-	var expb [8]byte
-	binary.BigEndian.PutUint64(expb[:], uint64(exp))
-	mac.Write(expb[:])
-	token = "t" + base64.RawURLEncoding.EncodeToString(append(mac.Sum(nil), expb[:]...))
-
+	var exp [8]byte
+	binary.BigEndian.PutUint64(exp[:], uint64(s.expires.Unix()))
+	mac.Write(exp[:])
+	token = base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	s.proof = sha256.Sum256([]byte(token))
 	w.mu.Lock()
-	w.sessions[sid] = &webSession{
-		id: sid, appID: app.ID, deviceID: app.DeviceID,
-		created: time.Now(), expires: time.Now().Add(webSessionTTL),
-		ip: clientIP(r), answered: make(chan struct{}),
+	defer w.mu.Unlock()
+	for id, old := range w.sessions {
+		if !now.Before(old.expires) {
+			delete(w.sessions, id)
+		}
 	}
-	w.mu.Unlock()
+	if len(w.sessions) >= maxWebSessions {
+		return "", "", errors.New("too many browser sessions")
+	}
+	w.sessions[sid] = s
 	return sid, token, nil
 }
 
-// VerifyToken checks a browser token against an app on the provider side
-// path (server-side re-verification is used by tests and diagnostics;
-// providers do the same computation locally).
-func (w *WebAccel) VerifyToken(token, sid, appID string) bool {
-	key, err := w.p2pKey()
-	if err != nil || len(token) < 2 || token[0] != 't' {
+func (s *webSession) valid(token, appID string) bool {
+	if s == nil || appID != s.appID || !time.Now().Before(s.expires) {
 		return false
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(token[1:])
-	if err != nil || len(raw) != 40 {
-		return false
-	}
-	exp := int64(binary.BigEndian.Uint64(raw[32:]))
-	if time.Now().Unix() > exp {
-		return false
-	}
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(sid))
-	mac.Write([]byte(appID))
-	mac.Write(raw[32:])
-	return hmac.Equal(mac.Sum(nil), raw[:32])
+	got := sha256.Sum256([]byte(token))
+	return hmac.Equal(s.proof[:], got[:])
 }
 
-// QueueOffer stores the browser's SDP offer and forwards it to the
-// provider device over its control channel.
-func (w *WebAccel) QueueOffer(sid string, sdp []byte) error {
+func (w *WebAccel) VerifyToken(token, sid, appID string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sessions[sid].valid(token, appID)
+}
+
+func (s *webSession) allows(r *http.Request, app *store.App) bool {
+	return app != nil && s.valid(r.Header.Get("X-FRPHK-Token"), app.ID) && s.deviceID == app.DeviceID && s.host == strings.ToLower(r.Host) && s.ip == clientIP(r)
+}
+
+func (w *WebAccel) QueueOffer(r *http.Request, sid, sdp string) error {
 	w.mu.Lock()
 	s := w.sessions[sid]
-	if s == nil {
+	if !s.allows(r, appFromContext(r)) || s.offered {
 		w.mu.Unlock()
-		return errors.New("webaccel: unknown session")
+		return errors.New("offer refused")
 	}
-	if s.offer != nil {
-		w.mu.Unlock()
-		return errors.New("webaccel: offer already set")
-	}
-	s.offer = sdp
-	deviceID, appID := s.deviceID, s.appID
+	s.offered = true
 	w.mu.Unlock()
-
-	ds := w.srv.sessions.Get(deviceID)
+	ds := w.srv.sessions.Get(s.deviceID)
 	if ds == nil {
-		return errors.New("webaccel: provider offline")
+		return errors.New("provider offline")
 	}
 	return ds.sess.Send(protocol.TypeWebSignal, &protocol.WebSignal{
-		SessionID: sid, AppID: appID, Kind: "offer", SDP: string(sdp),
+		SessionID: sid, AppID: s.appID, Kind: "offer", SDP: sdp, Host: s.host,
+		TokenHash: s.proof[:], ExpiresAt: s.expires.Unix(),
 	})
 }
 
-// SubmitAnswer stores the provider device's SDP answer.
-func (w *WebAccel) SubmitAnswer(sig *protocol.WebSignal) {
+// Only the authenticated device that received the offer can complete it.
+func (w *WebAccel) SubmitAnswer(deviceID string, sig *protocol.WebSignal) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	s := w.sessions[sig.SessionID]
-	if s == nil {
+	if s == nil || s.deviceID != deviceID || s.appID != sig.AppID || !s.offered || s.done || !time.Now().Before(s.expires) {
 		return
 	}
-	if sig.Kind == "answer" {
-		s.answer = json.RawMessage(sig.SDP)
-	} else if sig.Kind == "error" {
-		s.answerErr = sig.Error
-	}
-	select {
-	case <-s.answered:
+	switch sig.Kind {
+	case "answer":
+		if len(sig.SDP) == 0 || len(sig.SDP) > 128<<10 {
+			return
+		}
+		s.answer = sig.SDP
+	case "error":
+		s.answerErr = "provider refused negotiation"
 	default:
-		close(s.answered)
+		return
 	}
+	s.done = true
+	close(s.answered)
 }
 
-// WaitAnswer blocks until the provider answered or the timeout hits.
-func (w *WebAccel) WaitAnswer(sid string, timeout time.Duration) ([]byte, string, bool) {
-	deadline := time.Now().Add(timeout)
-	for {
-		w.mu.Lock()
-		s := w.sessions[sid]
-		if s == nil {
-			w.mu.Unlock()
-			return nil, "unknown session", false
-		}
-		if s.answer != nil || s.answerErr != "" {
-			ans, errMsg := s.answer, s.answerErr
-			w.mu.Unlock()
-			return ans, errMsg, true
-		}
+// WaitAnswer permits one outstanding poll. Successful reads consume the session.
+func (w *WebAccel) WaitAnswer(r *http.Request, sid string, timeout time.Duration) (string, error) {
+	w.mu.Lock()
+	s := w.sessions[sid]
+	if !s.allows(r, appFromContext(r)) || !s.offered || s.waiting {
 		w.mu.Unlock()
-		if time.Now().After(deadline) {
-			return nil, "timeout", false
+		return "", errors.New("answer refused")
+	}
+	s.waiting = true
+	w.mu.Unlock()
+	defer func() { w.mu.Lock(); s.waiting = false; w.mu.Unlock() }()
+	ctx, cancel := context.WithTimeout(r.Context(), min(timeout, time.Until(s.expires)))
+	defer cancel()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-s.answered:
+		w.mu.Lock()
+		delete(w.sessions, sid)
+		w.mu.Unlock()
+		if s.answerErr != "" {
+			return "", errors.New(s.answerErr)
 		}
-		select {
-		case <-s.answered:
-		case <-time.After(200 * time.Millisecond):
-		}
+		return s.answer, nil
 	}
 }
 
@@ -257,10 +213,6 @@ func clientIP(r *http.Request) string {
 	host := r.RemoteAddr
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
-	}
-	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		parts := strings.Split(fwd, ",")
-		host = strings.TrimSpace(parts[0])
 	}
 	return host
 }

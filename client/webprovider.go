@@ -1,294 +1,227 @@
+//go:build !android && !ios && !frphk_mobile
+
+// Only service-publishing devices may act as browser WebRTC providers.
 package client
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
+	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/gswxy/frp.hk/internal/limiter"
 	"github.com/gswxy/frp.hk/internal/protocol"
 	"github.com/gswxy/frp.hk/internal/transport"
 	"github.com/pion/webrtc/v4"
 )
 
-// webProvider is the device side of browser "smart direct" acceleration:
-// it answers WebRTC offers relayed by the server and serves authorized
-// HTTP requests for its OWN published website over an encrypted
-// DataChannel. The browser sends a server-issued HMAC token; the provider
-// verifies it locally, so the server never sees accelerated traffic.
-//
-// Security properties:
-//   - Only GET/HEAD requests are served over the channel.
-//   - Requests go exclusively to the local origin of the app that enabled
-//     acceleration — the channel can never be used as a generic proxy,
-//     SSRF ladder or internal-network scanner.
-//   - Tokens are short-lived, bound to (session, app) and signed with the
-//     server-distributed key.
-//   - Per-channel concurrency and request counts are capped.
+// The provider receives only a token digest over its authenticated control
+// link. Possession of a digest does not authorize another browser session.
 type webProvider struct {
-	c    *Client
-	log  *slog.Logger
-	mu   sync.Mutex
-	pcs  map[string]*webSessionConn // sessionID → live connection
-	key  []byte                     // server web_p2p key (from config)
-
-	// counters (cumulative per process; console reads deltas via reports)
-	sessions   atomic.Int64
-	failed     atomic.Int64
-	bytesSent  atomic.Int64
-	activeCh   atomic.Int64
-	lastFall   atomic.Value // string
-	running    atomic.Bool
+	c     *Client
+	slots chan struct{}
+	mu    sync.Mutex
+	stats map[string]*protocol.WebStat
 }
 
 type webSessionConn struct {
-	id       string
-	appID    string
-	pc       *webrtc.PeerConnection
+	ctx      context.Context
+	cancel   context.CancelFunc
+	app      *appRuntime
+	proof    []byte
+	host     string
 	dc       *webrtc.DataChannel
-	inflight chan struct{} // semaphore
-	reqCount atomic.Int64
-	closed   atomic.Bool
+	sendMu   sync.Mutex
+	mu       sync.Mutex
+	requests map[string]context.CancelFunc
+	started  int
 }
 
 func newWebProvider(c *Client) *webProvider {
-	return &webProvider{c: c, log: c.log, pcs: map[string]*webSessionConn{}}
+	return &webProvider{c: c, slots: make(chan struct{}, 128), stats: make(map[string]*protocol.WebStat)}
 }
 
-// SetKey installs the server-distributed token-signing key.
-func (w *webProvider) SetKey(key []byte) {
+func (w *webProvider) record(id string, update func(*protocol.WebStat)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.key = key
+	if w.stats[id] == nil {
+		w.stats[id] = &protocol.WebStat{AppID: id}
+	}
+	update(w.stats[id])
 }
 
-// Run reports stats periodically while the control session lives.
-func (w *webProvider) Run(ctx context.Context) {
-	w.running.Store(true)
-	t := time.NewTicker(5 * time.Second)
+func (w *webProvider) Run(ctx context.Context, sess transport.Link) {
+	t := time.NewTicker(3 * time.Second)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			w.closeAll()
 			return
 		case <-t.C:
-			w.report()
-		}
-	}
-}
-
-func (w *webProvider) report() {
-	apps := w.appsInUse()
-	for _, app := range apps {
-		rep := &protocol.WebStat{
-			AppID:       app,
-			Sessions:    w.sessions.Load(),
-			Failed:      w.failed.Load(),
-			Active:      int(w.activeCh.Load()),
-			BytesDirect: w.bytesSent.Load(),
-		}
-		if f, ok := w.lastFall.Load().(string); ok {
-			rep.LastFallback = f
-		}
-		if lp := w.c.link.Load(); lp != nil {
-			if err := (*lp).Send(protocol.TypeWebStat, rep); err != nil {
-				return
+			w.c.mu.Lock()
+			w.mu.Lock()
+			reports := make([]protocol.WebStat, 0, len(w.stats))
+			for id, rep := range w.stats {
+				if rt := w.c.active[id]; rt == nil || !rt.spec.P2PEnabled {
+					delete(w.stats, id)
+					continue
+				}
+				reports = append(reports, *rep)
+			}
+			w.mu.Unlock()
+			w.c.mu.Unlock()
+			for _, rep := range reports {
+				if err := sess.Send(protocol.TypeWebStat, &rep); err != nil {
+					return
+				}
 			}
 		}
 	}
 }
 
-func (w *webProvider) appsInUse() []string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	seen := map[string]bool{}
-	var out []string
-	for _, s := range w.pcs {
-		if !seen[s.appID] {
-			seen[s.appID] = true
-			out = append(out, s.appID)
-		}
-	}
-	return out
-}
-
-// stunURL derives this device's self-hosted STUN endpoint from the
-// server address (same host, probe port).
-func (w *webProvider) stunURL() string {
-	host, _, err := splitHost(w.c.cfg.Server)
-	if err != nil {
-		return ""
-	}
-	port := w.c.probePort()
-	if port <= 0 {
-		return ""
-	}
-	return "stun:" + net_JoinHostPort(host, port)
-}
-
-// HandleSignal processes one browser offer relayed by the server.
+// Reserve capacity before starting ICE or spawning an offer goroutine.
 func (w *webProvider) HandleSignal(ctx context.Context, sess transport.Link, sig *protocol.WebSignal) {
 	if sig.Kind != "offer" {
 		return
 	}
-	// The accelerated app must exist here, be an HTTP app and have smart
-	// direct enabled in the live configuration.
 	w.c.mu.Lock()
 	rt := w.c.active[sig.AppID]
 	w.c.mu.Unlock()
-	if rt == nil || rt.spec.Kind != "http" || !rt.spec.P2PEnabled {
-		w.answer(sess, sig.SessionID, sig.AppID, "", "smart direct not enabled for this app")
-		w.failed.Add(1)
-		w.lastFall.Store("provider disabled")
-		return
-	}
-
-	stun := w.stunURL()
-	cfg := webrtc.Configuration{ICEServers: []webrtc.ICEServer{}}
-	if stun != "" {
-		cfg.ICEServers = append(cfg.ICEServers, webrtc.ICEServer{URLs: []string{stun}})
-	}
-	pc, err := webrtc.NewPeerConnection(cfg)
-	if err != nil {
-		w.answer(sess, sig.SessionID, sig.AppID, "", "create peer connection: "+err.Error())
-		w.failed.Add(1)
-		w.lastFall.Store("provider error")
-		return
-	}
-
-	conn := &webSessionConn{id: sig.SessionID, appID: sig.AppID, pc: pc, inflight: make(chan struct{}, 6)}
-	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
-		conn.dc = dc
-		w.activeCh.Add(1)
-		w.sessions.Add(1)
-		dc.OnMessage(func(m webrtc.DataChannelMessage) {
-			if m.IsString {
-				return // control plane is binary
-			}
-			conn.handleFrame(w, dc, m.Data)
-		})
-		dc.OnClose(func() {
-			w.activeCh.Add(-1)
-			w.dropConn(conn)
-		})
-	})
-	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
-		if s == webrtc.PeerConnectionStateFailed || s == webrtc.PeerConnectionStateClosed || s == webrtc.PeerConnectionStateDisconnected {
-			w.activeCh.Add(-1)
-			w.dropConn(conn)
-		}
-	})
-
-	var offer webrtc.SessionDescription
-	if err := json.Unmarshal([]byte(sig.SDP), &offer); err != nil {
-		_ = pc.Close()
-		w.answer(sess, sig.SessionID, sig.AppID, "", "bad offer")
-		return
-	}
-	if err := pc.SetRemoteDescription(offer); err != nil {
-		_ = pc.Close()
-		w.answer(sess, sig.SessionID, sig.AppID, "", "set remote: "+err.Error())
-		w.failed.Add(1)
-		w.lastFall.Store("negotiation failed")
-		return
-	}
-	ans, err := pc.CreateAnswer(nil)
-	if err != nil {
-		_ = pc.Close()
-		w.answer(sess, sig.SessionID, sig.AppID, "", "create answer: "+err.Error())
-		return
-	}
-	gather := webrtc.GatheringCompletePromise(pc)
-	if err := pc.SetLocalDescription(ans); err != nil {
-		_ = pc.Close()
-		w.answer(sess, sig.SessionID, sig.AppID, "", "set local: "+err.Error())
+	if rt == nil || rt.spec.Kind != "http" || !rt.spec.P2PEnabled || len(sig.TokenHash) != sha256.Size || sig.ExpiresAt <= time.Now().Unix() {
+		w.answer(sess, sig, "", "app unavailable")
 		return
 	}
 	select {
-	case <-gather:
-	case <-time.After(5 * time.Second):
-		// Answer with whatever candidates exist; the browser falls back to
-		// the relayed HTTP path if ICE never completes.
-	}
-
-	w.mu.Lock()
-	if len(w.pcs) > 128 {
-		w.mu.Unlock()
-		_ = pc.Close()
-		w.answer(sess, sig.SessionID, sig.AppID, "", "too many sessions")
+	case w.slots <- struct{}{}:
+	default:
+		w.answer(sess, sig, "", "busy")
 		return
 	}
-	w.pcs[sig.SessionID] = conn
-	w.mu.Unlock()
-
-	if ld := pc.LocalDescription(); ld != nil {
-		raw, _ := json.Marshal(ld)
-		w.answer(sess, sig.SessionID, sig.AppID, string(raw), "")
-		w.log.Info("web direct session answered", "session", sig.SessionID, "app", sig.AppID)
-	}
+	go func() {
+		defer func() { <-w.slots }()
+		if err := w.connect(ctx, sess, sig, rt); err != nil && ctx.Err() == nil {
+			w.record(sig.AppID, func(st *protocol.WebStat) { st.Failed++; st.LastFallback = err.Error() })
+			w.answer(sess, sig, "", err.Error())
+		}
+	}()
 }
 
-func (w *webProvider) answer(sess transport.Link, sessionID, appID, sdp, errMsg string) {
+func (w *webProvider) answer(sess transport.Link, sig *protocol.WebSignal, sdp, reason string) {
 	kind := "answer"
-	if errMsg != "" {
+	if reason != "" {
 		kind = "error"
 	}
 	if err := sess.Send(protocol.TypeWebSignal, &protocol.WebSignal{
-		SessionID: sessionID, AppID: appID, Kind: kind, SDP: sdp, Error: errMsg,
+		Kind: kind, AppID: sig.AppID, SessionID: sig.SessionID, SDP: sdp, Error: reason,
 	}); err != nil {
-		w.log.Debug("web answer send failed", "err", err)
+		w.c.log.Debug("send browser answer", "err", err)
 	}
 }
 
-func (w *webProvider) dropConn(conn *webSessionConn) {
-	conn.closed.Store(true)
-	w.mu.Lock()
-	if w.pcs[conn.id] == conn {
-		delete(w.pcs, conn.id)
+func (w *webProvider) connect(parent context.Context, sess transport.Link, sig *protocol.WebSignal, rt *appRuntime) error {
+	var offer webrtc.SessionDescription
+	if json.Unmarshal([]byte(sig.SDP), &offer) != nil || offer.Type != webrtc.SDPTypeOffer {
+		return errors.New("invalid offer")
 	}
-	w.mu.Unlock()
-	_ = conn.pc.Close()
+	ctx, cancel := context.WithDeadline(parent, minTime(time.Unix(sig.ExpiresAt, 0), time.Now().Add(90*time.Second)))
+	defer cancel()
+	cfg := webrtc.Configuration{}
+	if host, _, err := net.SplitHostPort(w.c.cfg.Server); err == nil && w.c.probePort() > 0 {
+		cfg.ICEServers = []webrtc.ICEServer{{URLs: []string{"stun:" + net.JoinHostPort(host, strconv.Itoa(w.c.probePort()))}}}
+	}
+	pc, err := webrtc.NewPeerConnection(cfg)
+	if err != nil {
+		return errors.New("cannot initialize WebRTC")
+	}
+	defer pc.Close()
+	opened := make(chan *webrtc.DataChannel, 1)
+	var claimed atomic.Bool
+	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		if dc.Label() != "frphk" || !claimed.CompareAndSwap(false, true) {
+			_ = dc.Close()
+			return
+		}
+		s := &webSessionConn{ctx: ctx, cancel: cancel, app: rt, host: sig.Host, proof: sig.TokenHash, dc: dc, requests: make(map[string]context.CancelFunc)}
+		dc.OnClose(cancel)
+		dc.OnMessage(func(m webrtc.DataChannelMessage) {
+			if !m.IsString {
+				s.handleFrame(w, m.Data)
+			}
+		})
+		dc.OnOpen(func() {
+			select {
+			case opened <- dc:
+			case <-ctx.Done():
+			}
+		})
+	})
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		switch state {
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateDisconnected:
+			cancel()
+		}
+	})
+	if pc.SetRemoteDescription(offer) != nil {
+		return errors.New("invalid browser description")
+	}
+	desc, err := pc.CreateAnswer(nil)
+	if err != nil {
+		return errors.New("cannot create answer")
+	}
+	gather := webrtc.GatheringCompletePromise(pc)
+	if pc.SetLocalDescription(desc) != nil {
+		return errors.New("cannot set answer")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-gather:
+	case <-time.After(5 * time.Second):
+	}
+	raw, err := json.Marshal(pc.LocalDescription())
+	if err != nil {
+		return errors.New("cannot encode answer")
+	}
+	w.answer(sess, sig, string(raw), "")
+	select {
+	case <-opened:
+		w.record(sig.AppID, func(st *protocol.WebStat) { st.Sessions++; st.Active++ })
+		defer w.record(sig.AppID, func(st *protocol.WebStat) { st.Active-- })
+	case <-ctx.Done():
+		return errors.New("negotiation closed")
+	case <-time.After(15 * time.Second):
+		return errors.New("ICE timeout")
+	}
+	<-ctx.Done()
+	return nil
 }
 
-func (w *webProvider) closeAll() {
-	w.running.Store(false)
-	w.mu.Lock()
-	conns := make([]*webSessionConn, 0, len(w.pcs))
-	for _, c := range w.pcs {
-		conns = append(conns, c)
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
 	}
-	w.pcs = map[string]*webSessionConn{}
-	w.mu.Unlock()
-	for _, c := range conns {
-		_ = c.pc.Close()
-	}
+	return b
 }
 
-// ---- DataChannel protocol ---------------------------------------------------
-//
-// Binary frames: [type(1)][len(4)][payload].
-//
-//	types: 1 request header (JSON)   browser → provider
-//	       2 cancel request          browser → provider
-//	       3 response header (JSON)  provider → browser
-//	       4 body chunk              provider → browser
-//	       5 response end (trailer)  provider → browser
-//	       6 error                   provider → browser
-
+// Every ordered DataChannel message is a complete frame. Control payloads
+// are JSON. A chunk begins with a one-byte ID length and the request ID,
+// so interleaved concurrent downloads can be demultiplexed without copying
+// file contents through a JSON encoder.
 const (
 	frameRequest  = 1
 	frameCancel   = 2
@@ -296,263 +229,196 @@ const (
 	frameChunk    = 4
 	frameEnd      = 5
 	frameError    = 6
+	maxAssetBytes = 32 << 20
 )
 
 type channelRequest struct {
-	ID     string            `json:"id"`
-	Token  string            `json:"token"`
-	Method string            `json:"method"`
-	Path   string            `json:"path"`
-	Range  string            `json:"range,omitempty"`
-}
-
-type channelResponse struct {
-	ID          string      `json:"id"`
-	Status      int         `json:"status"`
-	Headers     http.Header `json:"headers"`
-	ContentType string      `json:"content_type,omitempty"`
-	Length      int64       `json:"length,omitempty"`
-}
-
-type channelTrailer struct {
 	ID     string `json:"id"`
-	SHA256 string `json:"sha256,omitempty"`
-	Sent   int64  `json:"sent"`
+	Token  string `json:"token"`
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	Range  string `json:"range,omitempty"`
 }
 
-func writeFrame(dc *webrtc.DataChannel, t byte, payload []byte) error {
-	hdr := make([]byte, 5)
-	hdr[0] = t
-	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(payload)))
-	if err := dc.Send(hdr); err != nil {
+func (s *webSessionConn) send(kind byte, payload []byte) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if len(payload) > 60<<10 {
+		return errors.New("frame too large")
+	}
+	for s.dc.BufferedAmount() > 1<<20 {
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
+	buf := make([]byte, 5+len(payload))
+	buf[0] = kind
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(payload)))
+	copy(buf[5:], payload)
+	if err := s.dc.Send(buf); err != nil {
+		s.cancel()
 		return err
-	}
-	if len(payload) == 0 {
-		return nil
-	}
-	// Chunk large payloads: DataChannel messages above ~256KB risk SCTP
-	// fragmentation issues; 64KB keeps behavior predictable.
-	const maxMsg = 64 * 1024
-	for len(payload) > 0 {
-		n := len(payload)
-		if n > maxMsg {
-			n = maxMsg
-		}
-		if err := dc.Send(payload[:n]); err != nil {
-			return err
-		}
-		payload = payload[n:]
 	}
 	return nil
 }
-
-// handleFrame routes one protocol frame from the browser.
-func (s *webSessionConn) handleFrame(w *webProvider, dc *webrtc.DataChannel, data []byte) {
-	if len(data) < 5 || s.closed.Load() {
-		return
+func (s *webSessionConn) sendJSON(kind byte, msg any) error {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
 	}
-	typ := data[0]
-	n := binary.BigEndian.Uint32(data[1:5])
-	if int(n) > len(data)-5 {
-		return
-	}
-	payload := data[5 : 5+n]
-	switch typ {
-	case frameRequest:
-		var req channelRequest
-		if err := json.Unmarshal(payload, &req); err != nil {
-			_ = writeFrame(dc, frameError, []byte(`{"error":"bad request frame"}`))
-			return
-		}
-		select {
-		case s.inflight <- struct{}{}:
-		default:
-			_ = writeFrame(dc, frameError, []byte(`{"error":"busy","id":"`+req.ID+`"}`))
-			return
-		}
-		go func() {
-			defer func() { <-s.inflight }()
-			s.serveRequest(w, dc, &req)
-		}()
-	case frameCancel:
-		// Cancellation is best-effort v1: in-flight fetches finish fast
-		// because bodies stream in bounded chunks.
-	default:
+	return s.send(kind, data)
+}
+func (s *webSessionConn) fail(id, why string) {
+	if err := s.sendJSON(frameError, map[string]string{"id": id, "error": why}); err != nil {
+		s.cancel()
 	}
 }
 
-// verifyToken checks the server-issued HMAC token locally.
-func (w *webProvider) verifyToken(token, sid, appID string) bool {
-	w.mu.Lock()
-	key := w.key
-	w.mu.Unlock()
-	if len(key) == 0 {
+var requestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+var byteRange = regexp.MustCompile(`^bytes=([0-9]{1,19}-[0-9]{0,19}|-[0-9]{1,19})$`)
+var staticAsset = regexp.MustCompile(`(?i)\.(png|jpe?g|gif|webp|avif|bmp|ico|mp4|webm|mkv|mov|m4v|mp3|ogg|flac|wav|opus|woff2?|ttf|otf|eot|zip|tar|gz|bz2|xz|7z|rar|iso|pdf|apk|dmg|exe|msi|bin)$`)
+var protectedPath = regexp.MustCompile(`(?i)/([.]|admin/|wp-admin/|wp-login[.]|login/|logout/|signin/|signup/|auth/|api/|graphql/|pay/|payment/|checkout/|account/|private/|ws/)`)
+
+// Only public assets are eligible. Reject absolute/network-path references,
+// ambiguous escaping, query credentials and traversal before contacting the app.
+func validAssetPath(raw string) bool {
+	if len(raw) > 4096 || !strings.HasPrefix(raw, "/") || strings.ContainsAny(raw, "?#") {
 		return false
 	}
-	if len(token) < 2 || token[0] != 't' {
+	u, err := url.ParseRequestURI(raw)
+	if err != nil || u.IsAbs() || u.Host != "" || u.User != nil {
 		return false
 	}
-	raw, err := base64URLDecode(token[1:])
-	if err != nil || len(raw) != 40 {
-		return false
-	}
-	exp := int64(binary.BigEndian.Uint64(raw[32:]))
-	if time.Now().Unix() > exp {
-		return false
-	}
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(sid))
-	mac.Write([]byte(appID))
-	mac.Write(raw[32:])
-	return hmac.Equal(mac.Sum(nil), raw[:32])
+	p := u.Path
+	return path.Clean(p) == p && !strings.ContainsAny(p, "\\%?#;\x00\r\n") && !protectedPath.MatchString(p) && staticAsset.MatchString(p)
 }
 
-// serveRequest performs one authorized local fetch and streams it back.
-func (s *webSessionConn) serveRequest(w *webProvider, dc *webrtc.DataChannel, req *channelRequest) {
-	if !w.verifyToken(req.Token, s.id, s.appID) {
-		_ = writeFrame(dc, frameError, []byte(`{"id":"`+esc(req.ID)+`","error":"unauthorized"}`))
+func (s *webSessionConn) handleFrame(w *webProvider, data []byte) {
+	if len(data) < 5 || len(data) > 8192 || int(binary.BigEndian.Uint32(data[1:5])) != len(data)-5 || s.ctx.Err() != nil {
 		return
 	}
-	if req.Method != "GET" && req.Method != "HEAD" {
-		_ = writeFrame(dc, frameError, []byte(`{"id":"`+esc(req.ID)+`","error":"method not allowed"}`))
+	var req channelRequest
+	if json.Unmarshal(data[5:], &req) != nil || !requestID.MatchString(req.ID) {
 		return
 	}
-	if s.reqCount.Add(1) > 4096 {
-		_ = writeFrame(dc, frameError, []byte(`{"id":"`+esc(req.ID)+`","error":"quota"}`))
+	s.mu.Lock()
+	if data[0] == frameCancel {
+		if cancel := s.requests[req.ID]; cancel != nil {
+			cancel()
+		}
+		s.mu.Unlock()
 		return
 	}
+	if data[0] != frameRequest || s.requests[req.ID] != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.started++
+	if s.started > 4096 || len(s.requests) >= 6 {
+		s.mu.Unlock()
+		s.fail(req.ID, "quota")
+		return
+	}
+	hash := sha256.Sum256([]byte(req.Token))
+	if !hmac.Equal(s.proof, hash[:]) {
+		s.mu.Unlock()
+		s.fail(req.ID, "unauthorized")
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
+	s.requests[req.ID] = cancel
+	s.mu.Unlock()
+	go func() {
+		defer func() { cancel(); s.mu.Lock(); delete(s.requests, req.ID); s.mu.Unlock() }()
+		if err := s.serveRequest(ctx, w, &req); err != nil && ctx.Err() == nil {
+			s.fail(req.ID, err.Error())
+		}
+	}()
+}
 
+var assetHTTP = &http.Client{
+	Timeout:       60 * time.Second,
+	Transport:     &http.Transport{Proxy: nil, DisableCompression: true, MaxResponseHeaderBytes: 32 << 10, MaxIdleConns: 32, IdleConnTimeout: 30 * time.Second},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func (s *webSessionConn) serveRequest(ctx context.Context, w *webProvider, req *channelRequest) error {
+	if req.Method != "GET" || !validAssetPath(req.Path) || (req.Range != "" && !byteRange.MatchString(req.Range)) {
+		return errors.New("use HTTP")
+	}
 	w.c.mu.Lock()
-	rt := w.c.active[s.appID]
+	active := w.c.active[s.app.spec.ID] == s.app
 	w.c.mu.Unlock()
-	if rt == nil {
-		_ = writeFrame(dc, frameError, []byte(`{"id":"`+esc(req.ID)+`","error":"app unavailable"}`))
-		return
+	if !active {
+		return errors.New("app changed")
 	}
-	origin := strings.TrimSuffix(rt.spec.Local, "/")
+	origin := strings.TrimSuffix(s.app.spec.Local, "/")
 	if !strings.Contains(origin, "://") {
 		origin = "http://" + origin
 	}
-	target := origin + sanitizedPath(req.Path)
-
-	httpReq, err := http.NewRequestWithContext(context.Background(), req.Method, target, nil)
+	r, err := http.NewRequestWithContext(ctx, "GET", origin+req.Path, nil)
 	if err != nil {
-		_ = writeFrame(dc, frameError, []byte(`{"id":"`+esc(req.ID)+`","error":"bad target"}`))
-		return
+		return errors.New("invalid origin")
 	}
+	r.Host = s.host
 	if req.Range != "" {
-		httpReq.Header.Set("Range", req.Range)
+		r.Header.Set("Range", req.Range)
 	}
-	client := &http.Client{Timeout: 120 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse // redirects pass through verbatim
-	}}
-	resp, err := client.Do(httpReq)
+	resp, err := assetHTTP.Do(r)
 	if err != nil {
-		_ = writeFrame(dc, frameError, []byte(`{"id":"`+esc(req.ID)+`","error":"origin unreachable"}`))
-		return
+		return errors.New("origin unavailable")
 	}
 	defer resp.Body.Close()
-
-	// Strip hop-by-hop and security-sensitive headers before forwarding.
-	safe := http.Header{}
-	for k, v := range resp.Header {
-		lk := strings.ToLower(k)
-		switch lk {
-		case "set-cookie", "www-authenticate", "proxy-authenticate", "server", "via", "alt-svc":
-			continue
+	cache := strings.ToLower(resp.Header.Get("Cache-Control"))
+	if resp.StatusCode != 200 && resp.StatusCode != 206 || resp.ContentLength > maxAssetBytes || resp.Header.Get("Content-Encoding") != "" || resp.Header.Get("Set-Cookie") != "" || strings.Contains(cache, "private") || strings.Contains(cache, "no-store") || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+		return errors.New("use HTTP")
+	}
+	headers := map[string]string{}
+	for _, h := range []string{"Content-Type", "Content-Range", "Content-Disposition", "Accept-Ranges", "Last-Modified", "ETag", "Cache-Control", "Cross-Origin-Resource-Policy", "X-Content-Type-Options"} {
+		if v := resp.Header.Get(h); v != "" {
+			headers[h] = v
 		}
-		safe[k] = v
 	}
-	head := channelResponse{
-		ID: req.ID, Status: resp.StatusCode, Headers: safe,
-		ContentType: resp.Header.Get("Content-Type"), Length: resp.ContentLength,
+	if err := s.sendJSON(frameResponse, map[string]any{"id": req.ID, "status": resp.StatusCode, "headers": headers, "length": resp.ContentLength}); err != nil {
+		return errors.New("header")
 	}
-	hb, _ := json.Marshal(head)
-	if err := writeFrame(dc, frameResponse, hb); err != nil {
-		return
-	}
-	if req.Method == "HEAD" {
-		_ = writeFrame(dc, frameEnd, mustJSON(&channelTrailer{ID: req.ID}))
-		return
-	}
-
-	// Stream the body with backpressure: wait whenever the channel buffer
-	// is saturated, and abort when the connection dies.
-	hash := sha256.New()
-	var sent int64
-	buf := make([]byte, 64*1024)
+	reader := limiter.New(s.app.spec.MaxMbps).Reader(resp.Body)
+	digest := sha256.New()
+	sent := 0
+	prefix := 1 + len(req.ID)
+	buf := make([]byte, 32<<10)
+	buf[0] = byte(len(req.ID))
+	copy(buf[1:], req.ID)
 	for {
-		if s.closed.Load() || dc.ReadyState() != webrtc.DataChannelStateOpen {
-			return
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		for dc.BufferedAmount() > 4*1024*1024 {
-			time.Sleep(20 * time.Millisecond)
-			if s.closed.Load() {
-				return
-			}
-		}
-		n, rerr := resp.Body.Read(buf)
+		n, err := reader.Read(buf[prefix:])
 		if n > 0 {
-			hash.Write(buf[:n])
-			sent += int64(n)
-			if err := writeFrame(dc, frameChunk, buf[:n]); err != nil {
-				return
+			sent += n
+			if sent > maxAssetBytes {
+				return errors.New("use HTTP")
+			}
+			digest.Write(buf[prefix : prefix+n])
+			if s.send(frameChunk, buf[:prefix+n]) != nil {
+				return errors.New("channel closed")
 			}
 		}
-		if rerr == io.EOF {
+		if err == io.EOF {
 			break
 		}
-		if rerr != nil {
-			_ = writeFrame(dc, frameError, []byte(`{"id":"`+esc(req.ID)+`","error":"stream"}`))
-			return
+		if err != nil {
+			return errors.New("stream failed")
 		}
 	}
-	w.bytesSent.Add(sent)
-	_ = writeFrame(dc, frameEnd, mustJSON(&channelTrailer{
-		ID: req.ID, SHA256: hex.EncodeToString(hash.Sum(nil)), Sent: sent,
-	}))
-}
-
-// sanitizedPath blocks path traversal and absolute URL injection; the
-// browser already sends origin-relative paths.
-func sanitizedPath(p string) string {
-	if p == "" || !strings.HasPrefix(p, "/") {
-		return "/"
+	if err := s.sendJSON(frameEnd, map[string]any{"id": req.ID, "sha256": hex.EncodeToString(digest.Sum(nil)), "sent": sent}); err != nil {
+		return fmt.Errorf("send trailer: %w", err)
 	}
-	u, err := url.Parse(p)
-	if err != nil || u.IsAbs() {
-		return "/"
-	}
-	return u.RequestURI()
-}
-
-func mustJSON(v any) []byte {
-	b, _ := json.Marshal(v)
-	return b
-}
-
-func esc(s string) string {
-	var b bytes.Buffer
-	json.HTMLEscape(&b, []byte(s))
-	return b.String()
-}
-
-func splitHost(hostport string) (string, string, error) {
-	if i := strings.LastIndex(hostport, ":"); i > 0 {
-		if !strings.Contains(hostport[i+1:], "]") {
-			return hostport[:i], hostport[i+1:], nil
-		}
-	}
-	return hostport, "", nil
-}
-
-func net_JoinHostPort(host string, port int) string {
-	if strings.Contains(host, ":") {
-		return fmt.Sprintf("[%s]:%d", host, port)
-	}
-	return fmt.Sprintf("%s:%d", host, port)
-}
-
-func base64URLDecode(s string) ([]byte, error) {
-	return base64.RawURLEncoding.DecodeString(s)
+	w.record(s.app.spec.ID, func(st *protocol.WebStat) { st.BytesDirect += int64(sent) })
+	return nil
 }

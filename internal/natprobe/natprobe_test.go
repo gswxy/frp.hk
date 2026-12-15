@@ -2,6 +2,7 @@ package natprobe
 
 import (
 	"net"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -9,10 +10,10 @@ import (
 // TestClassify covers the NAT decision table with pure inputs.
 func TestClassify(t *testing.T) {
 	cases := []struct {
-		name             string
-		m1, m2, local    string
-		coneEcho         bool
-		want             string
+		name          string
+		m1, m2, local string
+		coneEcho      bool
+		want          string
 	}{
 		{"public identity", "203.0.113.5:5000", "203.0.113.5:5000", "203.0.113.5:5000", false, NATPublic},
 		{"symmetric mapping", "198.51.100.9:40001", "198.51.100.9:40777", "192.168.1.5:5000", false, NATSymmetric},
@@ -123,4 +124,27 @@ func listenLoopback(t *testing.T) *net.UDPConn {
 		t.Fatal(err)
 	}
 	return ln
+}
+
+func TestObservationBudget(t *testing.T) {
+	s := NewServer(nil)
+	now := time.Now()
+	for i := 0; i <= maxObservations; i++ {
+		s.record(strconv.Itoa(i), "first", now)
+	}
+	if len(s.observed) != maxObservations {
+		t.Fatal("unbounded observations")
+	}
+	s.record("0", "second", now)
+	if a, ok := s.Observed("0"); !ok || a != "second" {
+		t.Fatal("failed to refresh at capacity")
+	}
+	s.record("new", "third", now.Add(13*time.Minute))
+	if len(s.observed) != 1 {
+		t.Fatal("stale entries not released")
+	}
+	s.record("old", "fourth", now.Add(-13*time.Minute))
+	if _, ok := s.Observed("old"); ok {
+		t.Fatal("expired observation used")
+	}
 }

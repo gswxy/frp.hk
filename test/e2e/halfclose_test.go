@@ -110,6 +110,7 @@ func TestRelayHalfClose(t *testing.T) {
 
 	env.mustAPI("POST", "/api/visitors", map[string]any{
 		"device_id":        visitorDev,
+		"secret":           created["secret"],
 		"name":             "office access",
 		"target_device_id": provider,
 		"target_app_id":    appID(app),

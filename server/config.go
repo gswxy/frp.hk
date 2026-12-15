@@ -84,7 +84,7 @@ func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
 			Bind:           "0.0.0.0:7000",
-			WebBind:        "0.0.0.0:7400",
+			WebBind:        "127.0.0.1:7400",
 			VhostHTTPBind:  "", // disabled until the administrator needs it
 			VhostHTTPSBind: "",
 			DataDir:        defaultDataDir(),

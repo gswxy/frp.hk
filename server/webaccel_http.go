@@ -2,10 +2,13 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,7 +36,7 @@ func (w *WebAccel) serveSDK(hh http.HandlerFunc) http.HandlerFunc {
 		switch r.URL.Path {
 		case bootJSPath:
 			wr.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-			wr.Header().Set("Cache-Control", "public, max-age=3600")
+			wr.Header().Set("Cache-Control", "no-cache")
 			data, _ := webAssets.ReadFile("webaccel/boot.js")
 			_, _ = wr.Write(data)
 			return
@@ -42,7 +45,7 @@ func (w *WebAccel) serveSDK(hh http.HandlerFunc) http.HandlerFunc {
 			// The worker claims scope "/" from a nested path; browsers
 			// require this header to allow it.
 			wr.Header().Set("Service-Worker-Allowed", "/")
-			wr.Header().Set("Cache-Control", "public, max-age=600")
+			wr.Header().Set("Cache-Control", "no-cache")
 			data, _ := webAssets.ReadFile("webaccel/sw.js")
 			_, _ = wr.Write(data)
 			return
@@ -57,6 +60,14 @@ func (w *WebAccel) serveSDK(hh http.HandlerFunc) http.HandlerFunc {
 // rate-limited and bound to the app that enabled smart direct.
 func (s *Server) HandleBrowserAPI(hh http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || !strings.EqualFold(u.Host, r.Host) || (u.Scheme != "http" && u.Scheme != "https") || (u.Scheme == "https") != (r.TLS != nil) {
+				http.Error(w, "origin refused", http.StatusForbidden)
+				return
+			}
+		}
 		switch r.URL.Path {
 		case sessionAPI:
 			if r.Method != http.MethodPost {
@@ -97,32 +108,31 @@ func (s *Server) HandleBrowserAPI(hh http.HandlerFunc) http.HandlerFunc {
 				SID string `json:"sid"`
 				SDP string `json:"sdp"`
 			}
-			if err := readJSONBodyFor(r, &req, 1<<20); err != nil || req.SDP == "" {
+			if err := readJSONBodyFor(r, &req, 128<<10); err != nil || req.SDP == "" {
 				http.Error(w, "bad request", http.StatusBadRequest)
 				return
 			}
-			if err := s.webaccel.QueueOffer(req.SID, []byte(req.SDP)); err != nil {
+			if err := s.webaccel.QueueOffer(r, req.SID, req.SDP); err != nil {
 				http.Error(w, "offer refused", http.StatusConflict)
 				return
 			}
 			writeJSONFor(w, http.StatusOK, map[string]any{"queued": true})
 			return
 		case answerAPI:
-			sid := r.URL.Query().Get("sid")
-			if sid == "" {
-				http.Error(w, "bad request", http.StatusBadRequest)
+			if r.Method != http.MethodGet {
+				http.Error(w, "method not allowed", 405)
 				return
 			}
-			ans, errMsg, ok := s.webaccel.WaitAnswer(sid, 20*time.Second)
-			if !ok {
-				writeJSONFor(w, http.StatusOK, map[string]any{"pending": true})
+			ans, err := s.webaccel.WaitAnswer(r, r.URL.Query().Get("sid"), 20*time.Second)
+			if err == context.DeadlineExceeded {
+				writeJSONFor(w, 200, map[string]bool{"pending": true})
 				return
 			}
-			if errMsg != "" && len(ans) == 0 {
-				writeJSONFor(w, http.StatusOK, map[string]any{"error": errMsg})
+			if err != nil {
+				http.Error(w, "answer refused", 403)
 				return
 			}
-			writeJSONFor(w, http.StatusOK, map[string]any{"sdp": string(ans)})
+			writeJSONFor(w, 200, map[string]string{"sdp": ans})
 			return
 		default:
 			hh(w, r)
@@ -146,7 +156,7 @@ func newSessionLimiter() *sessionLimiter {
 }
 
 const (
-	sessionRatePerMin = 12            // new sessions per IP per minute
+	sessionRatePerMin = 12 // new sessions per IP per minute
 	sessionBurst      = 4
 	sessionCachePurge = 10 * time.Minute
 )
@@ -158,12 +168,15 @@ func (l *sessionLimiter) allow(key string) bool {
 	b := l.seen[key]
 	if b == nil {
 		// Purge stale entries occasionally.
-		if len(l.seen) > 4096 {
+		if len(l.seen) >= 4096 {
 			for k, v := range l.seen {
 				if now.Sub(v.last) > sessionCachePurge {
 					delete(l.seen, k)
 				}
 			}
+		}
+		if len(l.seen) >= 4096 {
+			return false
 		}
 		b = &bucket{tokens: sessionBurst, last: now}
 		l.seen[key] = b

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -24,18 +25,18 @@ import (
 //     detection during classification probes;
 //   - the optional QUIC port accepts control-plane sessions over QUIC.
 //
-// STUN deliberately has no authentication (RFC 5389 public behavior);
-// responses never exceed request size, so the port is not an
-// amplification surface.
+// STUN discovery is public. Mapped addresses are routing hints only.
+// Peer connections still require a grant and authenticated device keys.
 type UDPPlane struct {
-	srv    *Server
-	log    *slog.Logger
-	stun   *natprobe.Server
-	pubIP  []string // server's public IPv4/IPv6 addresses for candidates
+	srv   *Server
+	log   *slog.Logger
+	stun  *natprobe.Server
+	pubIP []string // server's public IPv4/IPv6 addresses for candidates
 
-	punchLn *net.UDPConn // probe/punch port (STUN)
-	coneLn  *net.UDPConn // cone-test echo port
-	quicLn  *quic.Listener
+	secondLn *net.UDPConn // second mapping probe
+	punchLn  *net.UDPConn // probe/punch port (STUN)
+	coneLn   *net.UDPConn // cone-test echo port
+	quicLn   *quic.Listener
 
 	wg       sync.WaitGroup
 	closing  chan struct{}
@@ -57,9 +58,9 @@ func NewUDPPlane(s *Server) *UDPPlane {
 func (u *UDPPlane) PublicProbeAddrs() (probe1, probe2, cone string) {
 	p1, p2, c := u.srv.cfg.Server.PunchPort, u.srv.cfg.Server.PunchPort+1, u.srv.cfg.Server.ConePort()
 	for _, ip := range u.pubIP {
-		probe1 = fmt.Sprintf("%s:%d", ip, p1)
-		probe2 = fmt.Sprintf("%s:%d", ip, p2)
-		cone = fmt.Sprintf("%s:%d", ip, c)
+		probe1 = net.JoinHostPort(ip, strconv.Itoa(p1))
+		probe2 = net.JoinHostPort(ip, strconv.Itoa(p2))
+		cone = net.JoinHostPort(ip, strconv.Itoa(c))
 		if !strings.Contains(ip, ":") {
 			break // prefer IPv4 form for the default advertisement
 		}
@@ -78,8 +79,10 @@ func (u *UDPPlane) Start() error {
 			u.log.Warn("udp probe bind failed; direct connections disabled", "port", cfg.PunchPort, "err", err)
 		} else {
 			u.punchLn = ln
-			u.wg.Add(1)
-			go u.serveProbe(ln)
+			u.secondLn, err = net.ListenUDP("udp", &net.UDPAddr{Port: cfg.PunchPort + 1})
+			if err != nil {
+				u.log.Warn("secondary mapping probe unavailable", "port", cfg.PunchPort+1, "err", err)
+			}
 			u.log.Info("udp probe/stun listening", "port", cfg.PunchPort)
 		}
 		coneLn, err := net.ListenUDP("udp", &net.UDPAddr{Port: cfg.ConePort()})
@@ -89,6 +92,13 @@ func (u *UDPPlane) Start() error {
 			u.coneLn = coneLn
 			u.wg.Add(1)
 			go u.serveCone(coneLn)
+		}
+		// Publish all probe sockets before a worker can read the cone listener.
+		for _, sock := range []*net.UDPConn{u.punchLn, u.secondLn} {
+			if sock != nil {
+				u.wg.Add(1)
+				go u.serveProbe(sock)
+			}
 		}
 	}
 	if cfg.QuicBind != "" {
@@ -214,6 +224,9 @@ func (u *UDPPlane) Close() {
 		close(u.closing)
 		if u.punchLn != nil {
 			_ = u.punchLn.Close()
+		}
+		if u.secondLn != nil {
+			_ = u.secondLn.Close()
 		}
 		if u.coneLn != nil {
 			_ = u.coneLn.Close()

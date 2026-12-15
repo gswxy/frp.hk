@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gswxy/frp.hk/internal/auth"
+	"github.com/gswxy/frp.hk/internal/mesh"
 	"github.com/gswxy/frp.hk/internal/protocol"
 	"github.com/gswxy/frp.hk/internal/transport"
 	"github.com/gswxy/frp.hk/internal/util"
@@ -56,8 +57,10 @@ type Client struct {
 	ident *auth.Identity
 	st    state
 
-	link atomic.Pointer[transport.Link]
-	wg   sync.WaitGroup
+	packet    mesh.PacketDevice // set only for a platform-owned VPN
+	connected atomic.Bool
+	link      atomic.Pointer[transport.Link]
+	wg        sync.WaitGroup
 
 	mu            sync.Mutex
 	active        map[string]*appRuntime
@@ -73,7 +76,7 @@ type Client struct {
 	path    *pathAgent
 	peers   *peerManager
 	mesh    *meshEngine
-	webprov *webProvider
+	webprov browserProvider
 }
 
 // New creates a client bound to a state directory.
@@ -82,15 +85,15 @@ func New(cfg ClientConfig, log *slog.Logger) (*Client, error) {
 		return nil, errors.New("client: state_dir required")
 	}
 	c := &Client{
-		cfg:            cfg,
-		log:            log,
-		active:         make(map[string]*appRuntime),
-		visitors:       make(map[string]*visitorRuntime),
-		pending:        make(map[string]chan streamPair),
-		visitorParts:   make(map[string]*streamPair),
-		visitorParked:  make(map[string]streamPair),
-		relayParts:     make(map[string]*relayJoin),
-		healthState:    make(map[string]bool),
+		cfg:           cfg,
+		log:           log,
+		active:        make(map[string]*appRuntime),
+		visitors:      make(map[string]*visitorRuntime),
+		pending:       make(map[string]chan streamPair),
+		visitorParts:  make(map[string]*streamPair),
+		visitorParked: make(map[string]streamPair),
+		relayParts:    make(map[string]*relayJoin),
+		healthState:   make(map[string]bool),
 	}
 	if err := c.loadState(); err != nil {
 		return nil, err
@@ -101,6 +104,30 @@ func New(cfg ClientConfig, log *slog.Logger) (*Client, error) {
 	c.webprov = newWebProvider(c)
 	c.peers.SetMeshSink(c.mesh.SetPeerConn)
 	return c, nil
+}
+
+// NewPacketClient is a mesh-only client for a host-managed VPN. It does
+// not open listeners, publish local services, probe UDP endpoints, or
+// create network interfaces. A pinned TLS connection carries the relay.
+func NewPacketClient(cfg ClientConfig, log *slog.Logger, device mesh.PacketDevice) (*Client, error) {
+	if device == nil {
+		return nil, errors.New("client: packet device required")
+	}
+	cfg.P2P, cfg.Transport = false, "tcp"
+	c, err := New(cfg, log)
+	if err != nil {
+		return nil, err
+	}
+	c.packet = device
+	return c, nil
+}
+
+// Connected reports an authenticated session, excluding pending handshakes.
+func (c *Client) Connected() bool { return c.connected.Load() }
+
+// MeshStats returns packet counts and drops for the current network.
+func (c *Client) MeshStats() (rx, tx, dropped, denied int64, active bool) {
+	return c.mesh.Stats()
 }
 
 func (c *Client) loadState() error {
@@ -182,7 +209,7 @@ func (c *Client) Run(ctx context.Context) error {
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
-		case errors.Is(err, errRevoked):
+		case errors.Is(err, ErrRevoked):
 			return fmt.Errorf("client: this device has been revoked on the server; unenroll it or remove the state directory: %w", err)
 		case err != nil:
 			// Network changed while we were down? Retry immediately.
@@ -202,7 +229,8 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
-var errRevoked = errors.New("device revoked")
+// ErrRevoked is a terminal rejection of a previously enrolled device.
+var ErrRevoked = errors.New("device revoked")
 
 // connectOnce performs one full connect → auth → serve cycle.
 func (c *Client) connectOnce(ctx context.Context) error {
@@ -229,6 +257,10 @@ func (c *Client) connectOnce(ctx context.Context) error {
 		_ = sess.Close()
 	}()
 
+	// Cancellation must also interrupt a control read during authentication.
+	stopClose := context.AfterFunc(ctx, func() { _ = sess.Close() })
+	defer stopClose()
+
 	// Identify.
 	req := protocol.AuthRequest{
 		DeviceID:      c.st.DeviceID,
@@ -240,9 +272,24 @@ func (c *Client) connectOnce(ctx context.Context) error {
 	if err := sess.Send(protocol.TypeAuthRequest, &req); err != nil {
 		return err
 	}
-	challenge, err := expectFrame(sess, protocol.TypeAuthChallenge)
+	challenge, err := sess.Recv()
 	if err != nil {
 		return err
+	}
+	// A revoked device receives a rejection before any challenge. Do
+	// not ignore that frame and retry a permanently revoked identity.
+	if challenge.Type == protocol.TypeAuthReply {
+		var reply protocol.AuthReply
+		if err := protocol.Unmarshal(challenge.Body, &reply); err != nil {
+			return err
+		}
+		if reply.Code == protocol.CodeAuthRevoked {
+			return ErrRevoked
+		}
+		return fmt.Errorf("authentication rejected before challenge: %s", reply.Code)
+	}
+	if challenge.Type != protocol.TypeAuthChallenge {
+		return errors.New("client: expected authentication challenge")
 	}
 	var ch protocol.AuthChallenge
 	if err := protocol.Unmarshal(challenge.Body, &ch); err != nil {
@@ -262,10 +309,12 @@ func (c *Client) connectOnce(ctx context.Context) error {
 	}
 	if !reply.OK {
 		if reply.Code == protocol.CodeAuthRevoked {
-			return errRevoked
+			return ErrRevoked
 		}
 		return fmt.Errorf("authentication failed: %s", reply.Code)
 	}
+	c.connected.Store(true)
+	defer c.connected.Store(false)
 	c.log.Info("connected", "server", c.cfg.Server, "device", c.st.DeviceID, "transport", sess.Transport())
 
 	// Apply any configuration the server delivered with the auth reply.
@@ -312,15 +361,17 @@ func (c *Client) serve(ctx context.Context, sess transport.Link) error {
 	done := make(chan error, 2)
 
 	// Hybrid kernel: path discovery + direct links while connected.
+	c.peers.Reset()
 	if c.cfg.P2P {
-		c.peers.Reset()
 		c.wg.Add(2)
 		go func() { defer c.wg.Done(); c.path.run(kctx, sess) }()
 		go func() { defer c.wg.Done(); c.peers.pingLoop(kctx) }()
 		c.wg.Add(1)
 		go func() { defer c.wg.Done(); c.peers.Run(kctx, sess) }()
+	}
+	if c.packet == nil && c.webprov != nil {
 		c.wg.Add(1)
-		go func() { defer c.wg.Done(); c.webprov.Run(kctx) }()
+		go func() { defer c.wg.Done(); c.webprov.Run(kctx, sess) }()
 	}
 
 	go func() {
@@ -329,7 +380,12 @@ func (c *Client) serve(ctx context.Context, sess transport.Link) error {
 			if err != nil {
 				return
 			}
-			go c.handleStream(ctx, sess, stream)
+			if c.packet != nil {
+				// Mesh relay halves always originate on the device.
+				_ = stream.Close()
+				continue
+			}
+			go c.handleStream(kctx, sess, stream)
 		}
 	}()
 
@@ -338,7 +394,7 @@ func (c *Client) serve(ctx context.Context, sess transport.Link) error {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-kctx.Done():
 				return
 			case <-ticker.C:
 				if err := sess.Send(protocol.TypeHeartbeatPing, nil); err != nil {
@@ -355,14 +411,19 @@ func (c *Client) serve(ctx context.Context, sess transport.Link) error {
 				done <- err
 				return
 			}
-			if err := c.handleControlFrame(ctx, sess, frame); err != nil {
+			if err := c.handleControlFrame(kctx, sess, frame); err != nil {
 				done <- err
 				return
 			}
 		}
 	}()
 
-	err := <-done
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	kcancel()
 	c.peers.Shutdown()
 	c.teardownAll()
@@ -387,14 +448,20 @@ func (c *Client) handleControlFrame(ctx context.Context, sess transport.Link, f 
 		if err := protocol.Unmarshal(f.Body, &g); err != nil {
 			return err
 		}
+		if c.packet != nil && (g.Purpose != "mesh" || g.Mode == "direct") {
+			return nil
+		}
 		go c.peers.HandleGrant(ctx, sess, &g)
 		return nil
 	case protocol.TypeWebSignal:
+		if c.packet != nil || c.webprov == nil {
+			return nil
+		}
 		var sig protocol.WebSignal
 		if err := protocol.Unmarshal(f.Body, &sig); err != nil {
 			return err
 		}
-		go c.webprov.HandleSignal(ctx, sess, &sig)
+		c.webprov.HandleSignal(ctx, sess, &sig)
 		return nil
 	case protocol.TypeVisitorReply:
 		var rep protocol.VisitorReply
@@ -431,4 +498,10 @@ func (c *Client) handleControlFrame(ctx context.Context, sess transport.Link, f 
 	default:
 		return nil
 	}
+}
+
+// browserProvider is unavailable on mesh-only mobile builds.
+type browserProvider interface {
+	Run(context.Context, transport.Link)
+	HandleSignal(context.Context, transport.Link, *protocol.WebSignal)
 }

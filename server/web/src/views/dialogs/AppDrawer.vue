@@ -121,16 +121,9 @@ watch(open, (isOpen) => {
     subdomain.value = a.subdomain ?? ''
     domains.value = (a.domains ?? []).join(', ')
     remotePort.value = a.remote_port ? String(a.remote_port) : ''
-    maxMbps.value = ''
-    health.value = false
+    maxMbps.value = a.max_mbps ? String(a.max_mbps) : ''
+    health.value = a.health
     smartDirect.value = a.p2p_enabled ?? false
-    void refreshOverview().then(() => {
-      const fresh = store.apps.find((x) => x.id === a.id)
-      if (fresh) {
-        // store does not carry max_mbps/health in AppView; keep user defaults
-        remotePort.value = fresh.remote_port ? String(fresh.remote_port) : ''
-      }
-    })
   }
 })
 
@@ -178,12 +171,18 @@ function parsePort(value: string): number | null {
   return n
 }
 
+function parseMbps(value: string): number | null {
+  const raw = value.trim()
+  if (!raw) return null
+  return /^\d+$/.test(raw) && Number(raw) <= 1000000 ? Number(raw) : NaN
+}
+
 function step3Valid(): boolean {
   if (accessMode.value === 'invite') return true
   if (protocol.value === 'http' && !subdomain.value.trim() && !domains.value.trim()) return false
   const rp = parsePort(remotePort.value)
   if (Number.isNaN(rp)) return false
-  const mb = parsePort(maxMbps.value)
+  const mb = parseMbps(maxMbps.value)
   return !Number.isNaN(mb)
 }
 
@@ -236,7 +235,7 @@ async function submitCreate(): Promise<void> {
     const ds = parseDomains()
     if (ds.length) payload.domains = ds
   }
-  const mb = parsePort(maxMbps.value)
+  const mb = parseMbps(maxMbps.value)
   if (mb !== null) payload.max_mbps = mb
   if (health.value) payload.health = true
   if (kind === 'http' && smartDirect.value) payload.p2p_enabled = true
@@ -271,9 +270,9 @@ async function submitEdit(): Promise<void> {
     formError.value = t('wizard.validationPort')
     return
   }
-  const mb = parsePort(maxMbps.value)
+  const mb = parseMbps(maxMbps.value)
   if (Number.isNaN(mb)) {
-    formError.value = t('wizard.validationPort')
+    formError.value = t('wizard.validationBandwidth')
     return
   }
   if (a.kind === 'http' && !subdomain.value.trim() && !parseDomains().length) {
@@ -295,11 +294,8 @@ async function submitEdit(): Promise<void> {
     const orig = a.domains ?? []
     if (JSON.stringify(ds) !== JSON.stringify(orig)) payload.domains = ds
   }
-  // AppView does not expose max_mbps/health, so the edit form treats the
-  // checkbox as authoritative (hint text explains this) and only sends a
-  // bandwidth cap when the user typed one.
-  if (mb !== null) payload.max_mbps = mb
-  payload.health = health.value
+  if ((mb ?? 0) !== a.max_mbps) payload.max_mbps = mb ?? 0
+  if (health.value !== a.health) payload.health = health.value
   if (a.kind === 'http') {
     payload.p2p_enabled = smartDirect.value && !a.p2p_hide_origin
     payload.p2p_hide_origin = a.p2p_hide_origin ?? false

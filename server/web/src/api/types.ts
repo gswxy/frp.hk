@@ -49,6 +49,8 @@ export interface WebStat {
 }
 
 export interface AppView {
+  max_mbps: number
+  health: boolean
   id: string
   device_id: string
   name: string

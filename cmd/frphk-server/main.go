@@ -76,6 +76,7 @@ func cmdRun(log *slog.Logger) error {
 	// failing allocations).
 	if cfg.Server.MemoryLimitMB > 0 {
 		debug.SetMemoryLimit(int64(cfg.Server.MemoryLimitMB) << 20)
+		log.Info("Go soft memory limit", "bytes", debug.SetMemoryLimit(-1))
 	}
 	if lvl := cfg.Log.Level; lvl == "debug" {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))

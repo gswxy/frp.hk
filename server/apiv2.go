@@ -123,9 +123,9 @@ func (s *Server) handleMeshRoutes(w http.ResponseWriter, r *http.Request) {
 
 // DirectStatsView is the console's connection-truth panel.
 type DirectStatsView struct {
-	Paths map[string]*PathInfo             `json:"paths"` // deviceID → NAT/connectivity
-	Peers map[string][]protocol.PeerState  `json:"peers"` // deviceID → direct links
-	Web   map[string]*protocol.WebStat     `json:"web"`   // appID → browser direct stats
+	Paths map[string]*PathInfo            `json:"paths"` // deviceID → NAT/connectivity
+	Peers map[string][]protocol.PeerState `json:"peers"` // deviceID → direct links
+	Web   map[string]*protocol.WebStat    `json:"web"`   // appID → browser direct stats
 	Relay struct {
 		Grants int `json:"grants"`
 		Active int `json:"active_relay_half_bridges"`

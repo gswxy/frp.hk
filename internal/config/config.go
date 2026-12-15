@@ -121,10 +121,6 @@ type Document struct {
 	AppErrors []protocol.AppError `json:"app_errors,omitempty"`
 	Visitors  []VisitorSpec       `json:"visitors,omitempty"`
 	Mesh      *MeshSpec           `json:"mesh,omitempty"`
-	// WebP2PKey verifies browser direct-connection tokens when smart
-	// direct is enabled for any local HTTP app. Distributed only over the
-	// authenticated control channel.
-	WebP2PKey string `json:"web_p2p_key,omitempty"`
 }
 
 var (
@@ -152,7 +148,7 @@ func (d *Document) Validate() error {
 	seenVisitors := map[string]bool{}
 	for i := range d.Visitors {
 		v := &d.Visitors[i]
-		if err := v.validate(); err != nil {
+		if err := v.Validate(); err != nil {
 			return err
 		}
 		if seenVisitors[v.ID] {
@@ -291,7 +287,14 @@ func (a *AppSpec) validate(index int) error {
 	return nil
 }
 
-func (v *VisitorSpec) validate() error {
+// Validate checks an individual private entry before persistence or activation.
+func (v VisitorSpec) Validate() error {
+	if v.BindAddr != "" && v.BindAddr != "localhost" {
+		ip := net.ParseIP(v.BindAddr)
+		if ip == nil || !ip.IsLoopback() && !ip.IsPrivate() {
+			return fmt.Errorf("visitor %s: bind address must be loopback or private", v.ID)
+		}
+	}
 	if !idRe.MatchString(v.ID) {
 		return fmt.Errorf("visitor: invalid id")
 	}

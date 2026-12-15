@@ -2,7 +2,6 @@ package server
 
 import (
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -64,29 +63,16 @@ func (s *Server) buildConfig(deviceID string) ([]byte, error) {
 		if !v.Enabled {
 			continue
 		}
-		doc.Visitors = append(doc.Visitors, config.VisitorSpec{
-			ID:             v.ID,
-			Name:           v.Name,
-			TargetDeviceID: v.TargetDeviceID,
-			TargetAppID:    v.TargetAppID,
-			Secret:         "",
-			BindAddr:       v.BindAddr,
-			LocalPort:      v.LocalPort,
-		})
+		spec := visitorSpec(v)
+		if err := spec.Validate(); err != nil {
+			doc.AppErrors = append(doc.AppErrors, protocol.AppError{ID: v.ID, Code: protocol.CodeConfigInvalid, Message: err.Error()})
+			continue
+		}
+		doc.Visitors = append(doc.Visitors, spec)
 	}
 	// Mesh section: rendered for member devices when the network is on.
 	if m := s.meshMgr.Render(deviceID); m != nil {
 		doc.Mesh = m
-	}
-	// Browser smart-direct token key: only when some local HTTP app uses
-	// it (keeps unrelated documents free of secrets).
-	for _, a := range doc.Apps {
-		if a.Kind == config.KindHTTP && a.P2PEnabled {
-			if key, err := s.webaccel.p2pKey(); err == nil {
-				doc.WebP2PKey = base64.RawStdEncoding.EncodeToString(key)
-			}
-			break
-		}
 	}
 	return config.MarshalDocument(&doc)
 }
@@ -153,4 +139,16 @@ func (s *Server) HashSecret(secret string) (string, error) {
 // GenerateSecret returns a fresh high-entropy access secret.
 func GenerateSecret() (string, error) {
 	return util.RandomToken(24)
+}
+
+func visitorSpec(v *store.Visitor) config.VisitorSpec {
+	return config.VisitorSpec{
+		ID:             v.ID,
+		Name:           v.Name,
+		TargetDeviceID: v.TargetDeviceID,
+		TargetAppID:    v.TargetAppID,
+		Secret:         "",
+		BindAddr:       v.BindAddr,
+		LocalPort:      v.LocalPort,
+	}
 }

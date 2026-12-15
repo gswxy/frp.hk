@@ -132,8 +132,8 @@ func TestReconnectWithInvalidStoredApp(t *testing.T) {
 		doc, err := config.UnmarshalDocument(payload)
 		must(err)
 		must(doc.Validate())
-		if doc.Version != version || len(doc.Apps) != 1 || doc.Apps[0].ID != good.ID || doc.WebP2PKey != "" {
-			t.Fatalf("expected only the healthy app and no P2P key in version %d", version)
+		if doc.Version != version || len(doc.Apps) != 1 || doc.Apps[0].ID != good.ID || doc.Apps[0].P2PEnabled {
+			t.Fatalf("expected only the healthy app without smart direct in version %d", version)
 		}
 		if len(doc.AppErrors) != 1 || doc.AppErrors[0].ID != bad.ID ||
 			doc.AppErrors[0].Code != protocol.CodeConfigInvalid || doc.AppErrors[0].Message == "" {
@@ -184,8 +184,8 @@ func TestReconnectWithInvalidStoredApp(t *testing.T) {
 	recv(protocol.TypeConfigSync, &push)
 	doc, err := config.UnmarshalDocument(push.Config)
 	must(err)
-	if doc.Version != 4 || len(doc.Apps) != 2 || len(doc.AppErrors) != 0 || doc.WebP2PKey == "" {
-		t.Fatal("new config did not restore the repaired app and its smart-direct key")
+	if doc.Version != 4 || len(doc.Apps) != 2 || len(doc.AppErrors) != 0 || !doc.Apps[0].P2PEnabled && !doc.Apps[1].P2PEnabled {
+		t.Fatal("new config did not restore the repaired app and its smart-direct setting")
 	}
 	fixed := s.pub.lookupHTTPRoute("fixed.example.com")
 	if fixed == nil || s.appStatus(fixed.app).LastError != "" {

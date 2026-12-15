@@ -22,7 +22,7 @@ const (
 	CodeVisitorDenied    = "visitor.denied"
 	CodeServerBusy       = "server.busy"
 	CodeInternal         = "internal.error"
-	CodeP2PDenied        = "p2p.denied"   // direct connection not allowed for this pairing
+	CodeP2PDenied        = "p2p.denied"      // direct connection not allowed for this pairing
 	CodeP2PUnavailable   = "p2p.unavailable" // peer cannot do direct connections right now
 )
 
@@ -174,13 +174,13 @@ type DataReady struct {
 // are local interface addresses usable on a shared LAN. NATClass uses the
 // coarse classes above.
 type PathReport struct {
-	HasV4        bool     `json:"has_v4"`
-	HasV6        bool     `json:"has_v6"`
-	PublicV4     string   `json:"public_v4,omitempty"` // ip:port as seen by the server
-	PublicV6     string   `json:"public_v6,omitempty"`
-	NATClass     string   `json:"nat_class,omitempty"`
-	Candidates   []string `json:"candidates,omitempty"` // host candidates (LAN addresses)
-	ClientVersion string `json:"client_version,omitempty"`
+	HasV4         bool     `json:"has_v4"`
+	HasV6         bool     `json:"has_v6"`
+	PublicV4      string   `json:"public_v4,omitempty"` // ip:port as seen by the server
+	PublicV6      string   `json:"public_v6,omitempty"`
+	NATClass      string   `json:"nat_class,omitempty"`
+	Candidates    []string `json:"candidates,omitempty"` // host candidates (LAN addresses)
+	ClientVersion string   `json:"client_version,omitempty"`
 }
 
 // PeerNegotiate asks the server to set up a direct path to another device
@@ -188,7 +188,7 @@ type PathReport struct {
 // punching, must use the server relay, or are refused outright.
 type PeerNegotiate struct {
 	PeerID  string `json:"peer_id"`
-	Purpose string `json:"purpose"` // "stcp" or "mesh"
+	Purpose string `json:"purpose"`         // "stcp" or "mesh"
 	AppID   string `json:"app,omitempty"`   // stcp: target application
 	Token   string `json:"token,omitempty"` // stcp: reuse pairing proof
 }
@@ -198,17 +198,17 @@ type PeerNegotiate struct {
 // other; relay mode pre-provisions a bridge so either side can attach a
 // stream and be matched with its counterpart.
 type PeerGrant struct {
-	GrantID     string   `json:"grant_id"`
-	PeerID      string   `json:"peer_id"` // the OTHER device
-	Purpose     string   `json:"purpose"`
-	AppID       string   `json:"app,omitempty"` // stcp provider-side allowlist
-	Mode        string   `json:"mode"` // "direct", "relay" or "deny"
-	Reason      string   `json:"reason,omitempty"`
-	PeerPubKey  []byte   `json:"peer_pub_key,omitempty"`
+	GrantID        string   `json:"grant_id"`
+	PeerID         string   `json:"peer_id"` // the OTHER device
+	Purpose        string   `json:"purpose"`
+	AppID          string   `json:"app,omitempty"` // stcp provider-side allowlist
+	Mode           string   `json:"mode"`          // "direct", "relay" or "deny"
+	Reason         string   `json:"reason,omitempty"`
+	PeerPubKey     []byte   `json:"peer_pub_key,omitempty"`
 	PeerCandidates []string `json:"peer_candidates,omitempty"`
-	MyObserved  []string `json:"my_observed,omitempty"` // this device as seen by the server
-	RelayID     string   `json:"relay_id,omitempty"`    // relay: stream correlation id
-	ExpiresAt   int64    `json:"expires_at"`            // grant validity window (unix)
+	MyObserved     []string `json:"my_observed,omitempty"` // this device as seen by the server
+	RelayID        string   `json:"relay_id,omitempty"`    // relay: stream correlation id
+	ExpiresAt      int64    `json:"expires_at"`            // grant validity window (unix)
 	// WebRTC answer-side only: browser session this grant belongs to.
 	WebSession string `json:"web_session,omitempty"`
 }
@@ -245,6 +245,9 @@ type PathStateReport struct {
 // device for browser-initiated direct connections. SDP messages are
 // opaque blobs from the device's perspective.
 type WebSignal struct {
+	Host      string `json:"host,omitempty"`
+	TokenHash []byte `json:"token_hash,omitempty"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
 	SessionID string `json:"session_id"`
 	AppID     string `json:"app_id"`
 	Kind      string `json:"kind"` // "offer" | "answer"
@@ -256,11 +259,10 @@ type WebSignal struct {
 // device. All numbers come from real traffic counters.
 type WebStat struct {
 	AppID        string `json:"app_id"`
-	Sessions     int64  `json:"sessions"`      // direct sessions opened
-	Failed       int64  `json:"failed"`        // negotiations that fell back
-	Active       int    `json:"active"`        // currently open direct channels
-	BytesDirect  int64  `json:"bytes_direct"`  // served over direct channels
+	Sessions     int64  `json:"sessions"`     // direct sessions opened
+	Failed       int64  `json:"failed"`       // negotiations that fell back
+	Active       int    `json:"active"`       // currently open direct channels
+	BytesDirect  int64  `json:"bytes_direct"` // served over direct channels
 	RTTms        int    `json:"rtt_ms,omitempty"`
 	LastFallback string `json:"last_fallback,omitempty"` // why the last session fell back
 }
-

@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +41,26 @@ func (c *Client) applyDocument(ctx context.Context, version int64, payload []byt
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if c.packet != nil {
+		// A VPN grant never authorizes publishing phone services or
+		// opening local visitor listeners. Report skipped entries in the ACK.
+		deny := func(id string) {
+			doc.AppErrors = append(doc.AppErrors, protocol.AppError{
+				ID: id, Code: protocol.CodeConfigInvalid, Message: "device is mesh-only",
+			})
+		}
+		for _, app := range doc.Apps {
+			deny(app.ID)
+		}
+		for _, visitor := range doc.Visitors {
+			deny(visitor.ID)
+		}
+		doc.Apps, doc.Visitors = nil, nil
+	}
 
 	// Build lookup for the new set.
 	newApps := map[string]config.AppSpec{}
@@ -118,15 +137,6 @@ func (c *Client) applyDocument(ctx context.Context, version int64, payload []byt
 		c.log.Warn("persist state failed", "err", err)
 	}
 
-	// Browser smart-direct key (present only when some HTTP app uses it).
-	if doc.WebP2PKey != "" {
-		if raw, derr := base64.RawStdEncoding.DecodeString(doc.WebP2PKey); derr == nil {
-			c.webprov.SetKey(raw)
-		}
-	} else {
-		c.webprov.SetKey(nil)
-	}
-
 	c.ackConfig(version, true, applyErrs)
 	c.reportStatusLocked()
 	return nil
@@ -192,6 +202,10 @@ func (c *Client) reportStatusLocked() {
 func (c *Client) teardownAll() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.packet != nil {
+		// Drop queued packets and routes on every disconnect, including revocation.
+		_ = c.mesh.Apply(nil)
+	}
 	for id, rt := range c.active {
 		rt.stop()
 		delete(c.active, id)

@@ -388,6 +388,8 @@ type AccessView struct {
 }
 
 type AppView struct {
+	MaxMbps       int               `json:"max_mbps"`
+	Health        bool              `json:"health"`
 	ID            string            `json:"id"`
 	DeviceID      string            `json:"device_id"`
 	Name          string            `json:"name"`
@@ -496,6 +498,7 @@ func (s *Server) appStatus(a *store.App) AppStatView {
 func (s *Server) appView(a *store.App) AppView {
 	host := s.PublicHost()
 	av := AppView{
+		MaxMbps: a.MaxMbps, Health: a.HealthEnabled,
 		ID: a.ID, DeviceID: a.DeviceID, Name: a.Name, Kind: a.Kind,
 		LocalAddr: a.LocalAddr, RemotePort: a.RemotePort, SubDomain: a.SubDomain,
 		Domains: a.Domains, Enabled: a.Enabled, CreatedAt: a.CreatedAt,
@@ -896,6 +899,7 @@ func (s *Server) handleVisitorCreate(w http.ResponseWriter, r *http.Request) {
 		Name           string `json:"name"`
 		TargetDeviceID string `json:"target_device_id"`
 		TargetAppID    string `json:"target_app_id"`
+		Secret         string `json:"secret"`
 		BindAddr       string `json:"bind_addr"`
 		LocalPort      int    `json:"local_port"`
 	}
@@ -913,8 +917,25 @@ func (s *Server) handleVisitorCreate(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, protocol.CodeAppNotFound, "")
 		return
 	}
+	if !vdevice.Active() || !app.Enabled || appSpec(app).Validate() != nil {
+		apiError(w, 400, protocol.CodeAppDisabled, "")
+		return
+	}
 	if app.DeviceID != req.TargetDeviceID {
 		apiError(w, http.StatusBadRequest, protocol.CodeConfigInvalid, "target device mismatch")
+		return
+	}
+	if len(req.Secret) < 16 || len(req.Secret) > 256 {
+		apiError(w, 403, protocol.CodeSecretMismatch, "")
+		return
+	}
+	hash, err := s.HashSecret(req.Secret)
+	if err != nil {
+		apiError(w, 500, protocol.CodeInternal, "")
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(hash), []byte(app.SecretHash)) != 1 {
+		apiError(w, 403, protocol.CodeSecretMismatch, "")
 		return
 	}
 	if req.BindAddr == "" {
@@ -925,6 +946,10 @@ func (s *Server) handleVisitorCreate(w http.ResponseWriter, r *http.Request) {
 		TargetDeviceID: app.DeviceID, TargetAppID: app.ID,
 		SecretHash: app.SecretHash, BindAddr: req.BindAddr, LocalPort: req.LocalPort,
 		Enabled: true,
+	}
+	if err := visitorSpec(v).Validate(); err != nil {
+		apiError(w, 400, protocol.CodeConfigInvalid, err.Error())
+		return
 	}
 	if err := s.st.CreateVisitor(v); err != nil {
 		apiError(w, http.StatusInternalServerError, protocol.CodeInternal, "")
@@ -950,11 +975,17 @@ func (s *Server) handleVisitorUpdate(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "request.invalid", "")
 		return
 	}
+	copyVisitor := *v
+	v = &copyVisitor
 	if req.Name != "" {
 		v.Name = req.Name
 	}
 	if req.LocalPort != nil {
 		v.LocalPort = *req.LocalPort
+	}
+	if err := visitorSpec(v).Validate(); v.Enabled && err != nil {
+		apiError(w, 400, protocol.CodeConfigInvalid, err.Error())
+		return
 	}
 	if err := s.st.UpdateVisitor(v); err != nil {
 		apiError(w, http.StatusInternalServerError, protocol.CodeInternal, "")
@@ -973,7 +1004,13 @@ func (s *Server) handleVisitorEnable(enabled bool) apiHandler {
 			apiError(w, http.StatusNotFound, protocol.CodeAppNotFound, "")
 			return
 		}
+		copyVisitor := *v
+		v = &copyVisitor
 		v.Enabled = enabled
+		if err := visitorSpec(v).Validate(); v.Enabled && err != nil {
+			apiError(w, 400, protocol.CodeConfigInvalid, err.Error())
+			return
+		}
 		if err := s.st.UpdateVisitor(v); err != nil {
 			apiError(w, http.StatusInternalServerError, protocol.CodeInternal, "")
 			return

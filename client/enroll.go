@@ -52,6 +52,8 @@ func (c *Client) Enroll(ctx context.Context, server, token, fingerprint, name st
 		return fmt.Errorf("dial server: %w", err)
 	}
 	defer raw.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer stopClose()
 	tlsConn := tls.Client(raw, tlsCfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return fmt.Errorf("tls handshake: %w", err)

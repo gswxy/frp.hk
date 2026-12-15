@@ -453,10 +453,17 @@ func (s *Server) serveDeviceSession(sess transport.Link, device *store.Device, r
 			if err := protocol.Unmarshal(frame.Body, &ps); err == nil {
 				s.stat.UpdatePeerStates(device.ID, ps.Peers)
 			}
+		case protocol.TypeWebSignal:
+			var sig protocol.WebSignal
+			if err := protocol.Unmarshal(frame.Body, &sig); err == nil {
+				s.webaccel.SubmitAnswer(device.ID, &sig)
+			}
 		case protocol.TypeWebStat:
 			var ws protocol.WebStat
 			if err := protocol.Unmarshal(frame.Body, &ws); err == nil {
-				s.webaccel.RecordStat(device.ID, &ws)
+				if app, err := s.st.GetApp(ws.AppID); err == nil && app.DeviceID == device.ID && app.Enabled && app.P2PEnabled && !app.P2PHideOrigin {
+					s.webaccel.RecordStat(device.ID, &ws)
+				}
 			}
 		case protocol.TypeDataReady:
 			var dr protocol.DataReady
@@ -550,6 +557,10 @@ func (s *Server) handleVisitorOpen(ds *deviceSession, f *protocol.Frame) {
 	app, err := s.st.GetApp(visitor.TargetAppID)
 	if err != nil || app.Kind != config.KindSTCP || !app.Enabled || appSpec(app).Validate() != nil {
 		s.visitorDenied(ds, &open, protocol.CodeAppNotFound, "target app missing or not private")
+		return
+	}
+	if visitor.TargetDeviceID != app.DeviceID || visitor.SecretHash == "" || visitor.SecretHash != app.SecretHash || visitorSpec(visitor).Validate() != nil {
+		s.visitorDenied(ds, &open, protocol.CodeVisitorDenied, "private entry invalid")
 		return
 	}
 	provider := s.sessions.Get(app.DeviceID)

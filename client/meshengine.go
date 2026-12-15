@@ -35,7 +35,17 @@ func (e *meshEngine) Apply(spec *config.MeshSpec) error {
 		e.stopLocked()
 		return nil
 	}
-	if e.node == nil {
+	if e.c.packet != nil {
+		if err := e.c.packet.Configure(spec); err != nil {
+			e.stopLocked()
+			return fmt.Errorf("mesh engine: platform VPN: %w", err)
+		}
+		if e.node == nil {
+			e.startLocked(mesh.NewPacketNode(spec, e.c.st.DeviceID, e.c.log, e.c.packet))
+		} else {
+			e.node.Configure(spec)
+		}
+	} else if e.node == nil {
 		// The TUN device name may be held briefly by a predecessor
 		// process restarting (EBUSY until its fd drains). Retry so a
 		// restart converges by itself instead of leaving the mesh off
@@ -62,14 +72,7 @@ func (e *meshEngine) Apply(spec *config.MeshSpec) error {
 			node.Close()
 			return fmt.Errorf("mesh engine: address: %w", err)
 		}
-		e.node = node
-		stop := make(chan struct{})
-		e.stop = stop
-		go func() {
-			if err := node.Run(stop); err != nil {
-				e.c.log.Error("mesh node stopped", "err", err)
-			}
-		}()
+		e.startLocked(node)
 		e.c.log.Info("mesh network joined", "virtual_ip", spec.VirtualIP, "cidr", spec.CIDR, "iface", name)
 	} else {
 		e.node.Configure(spec)
@@ -80,6 +83,17 @@ func (e *meshEngine) Apply(spec *config.MeshSpec) error {
 		e.c.peers.RequestLink(context.Background(), p.DeviceID, "mesh", "")
 	}
 	return nil
+}
+
+func (e *meshEngine) startLocked(node *mesh.Node) {
+	e.node = node
+	stop := make(chan struct{})
+	e.stop = stop
+	go func() {
+		if err := node.Run(stop); err != nil {
+			e.c.log.Error("mesh node stopped", "err", err)
+		}
+	}()
 }
 
 // Inject hands an inbound packet from a peer to the TUN device.

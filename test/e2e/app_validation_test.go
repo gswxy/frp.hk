@@ -68,4 +68,11 @@ func TestHTTPAppDomainValidation(t *testing.T) {
 	if got := checkSite("app.localhost"); got != version+1 {
 		t.Fatalf("valid edit produced config version %v, want %v", got, version+1)
 	}
+	for _, v := range []int{20, 0} {
+		env.mustAPI("POST", path, map[string]any{"health": v > 0, "max_mbps": v}, 200)
+		view := env.mustAPI("GET", "/api/overview", nil, 200)["apps"].([]any)[0].(map[string]any)
+		if view["health"] != (v > 0) || view["max_mbps"] != float64(v) {
+			t.Fatal("application settings did not round trip")
+		}
+	}
 }

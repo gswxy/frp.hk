@@ -39,6 +39,16 @@ type PeerConn interface {
 	Close() error
 }
 
+// PacketDevice is a platform-owned packet tunnel. The host, not this
+// library, obtains VPN consent and installs routes. Outbound must wake
+// when stop closes. Inbound must copy the buffer before returning.
+type PacketDevice interface {
+	Configure(spec *config.MeshSpec) error
+	Outbound(stop <-chan struct{}) []byte
+	Inbound(peerID string, packet []byte) bool
+	Close()
+}
+
 // Stats are real counters for console reporting.
 type Stats struct {
 	RxPackets atomic.Int64
@@ -54,6 +64,7 @@ type Node struct {
 	selfID string
 	spec   *config.MeshSpec
 	dev    tun.Device
+	packet PacketDevice
 
 	mu    sync.RWMutex
 	peers map[string]PeerConn // configured peers, nil while disconnected
@@ -100,6 +111,14 @@ func New(spec *config.MeshSpec, selfID string, log Logger) (*Node, error) {
 	n := &Node{selfID: selfID, dev: dev, log: log}
 	n.Configure(spec)
 	return n, nil
+}
+
+// NewPacketNode routes packets for an external VPN interface. It never
+// opens a system TUN or changes the host network configuration.
+func NewPacketNode(spec *config.MeshSpec, selfID string, log Logger, device PacketDevice) *Node {
+	n := &Node{selfID: selfID, packet: device, log: log}
+	n.Configure(spec)
+	return n
 }
 
 // Configure atomically publishes the peer set, routing table and ACLs.
@@ -214,6 +233,15 @@ func (n *Node) StatsSnapshot() (rx, tx, dropped, aclDenied int64) {
 const maxTunRead = 64 * 1024
 
 func (n *Node) Run(stop <-chan struct{}) error {
+	if n.packet != nil {
+		for {
+			outer := n.packet.Outbound(stop)
+			if outer == nil || n.closed.Load() {
+				return nil
+			}
+			n.routeOutbound(outer)
+		}
+	}
 	buf := make([]byte, tunHeadroom+maxTunRead)
 	sizes := make([]int, 1)
 	for {
@@ -263,14 +291,24 @@ func (n *Node) Inject(fromPeer string, conn PeerConn, packet []byte) {
 		n.stats.ACLDenied.Add(1)
 		return
 	}
+	if n.packet != nil {
+		if !n.packet.Inbound(fromPeer, packet) {
+			n.stats.Dropped.Add(1)
+			return
+		}
+	} else {
+		buf := make([]byte, tunHeadroom+len(packet))
+		copy(buf[tunHeadroom:], packet)
+		if _, err := n.dev.Write([][]byte{buf}, tunHeadroom); err != nil {
+			if !n.closed.Load() {
+				n.log.Warn("mesh tun write failed", "err", err)
+			}
+			n.stats.Dropped.Add(1)
+			return
+		}
+	}
 	n.stats.RxPackets.Add(1)
 	n.stats.RxBytes.Add(int64(len(packet)))
-	buf := make([]byte, tunHeadroom+len(packet))
-	copy(buf[tunHeadroom:], packet)
-	if _, err := n.dev.Write([][]byte{buf}, tunHeadroom); err != nil && !n.closed.Load() {
-		n.log.Warn("mesh tun write failed", "err", err)
-		n.stats.Dropped.Add(1)
-	}
 }
 
 func (n *Node) routeOutbound(packet []byte) {
@@ -311,7 +349,11 @@ func (n *Node) routeOutbound(packet []byte) {
 // Close shuts the node and its TUN device down.
 func (n *Node) Close() {
 	if n.closed.CompareAndSwap(false, true) {
-		_ = n.dev.Close()
+		if n.packet != nil {
+			n.packet.Close()
+		} else {
+			_ = n.dev.Close()
+		}
 	}
 	n.mu.Lock()
 	old := n.peers

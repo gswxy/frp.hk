@@ -41,12 +41,12 @@ const (
 
 // Result is one probe outcome.
 type Result struct {
-	PublicV4  string   // mapped ip:port of the probe socket (IPv4 path)
-	PublicV6  string   // mapped ip:port of the probe socket (IPv6 path)
-	NATClass  string   // one of the classes above, or "unknown"
+	PublicV4   string   // mapped ip:port of the probe socket (IPv4 path)
+	PublicV6   string   // mapped ip:port of the probe socket (IPv6 path)
+	NATClass   string   // one of the classes above, or "unknown"
 	Candidates []string // local interface addresses (host candidates)
-	HasV4     bool
-	HasV6     bool
+	HasV4      bool
+	HasV6      bool
 }
 
 // ObserveFunc receives (deviceID, observed ip:port) for every STUN probe
@@ -59,8 +59,9 @@ type ObserveFunc func(deviceID, observed string)
 type Server struct {
 	logErr func(err error)
 
-	mu       sync.Mutex
-	observed map[string]string // deviceID → latest observed ip:port
+	mu        sync.Mutex
+	observed  map[string]observation
+	nextSweep time.Time
 }
 
 // NewServer creates a STUN responder.
@@ -68,7 +69,7 @@ func NewServer(logErr func(error)) *Server {
 	if logErr == nil {
 		logErr = func(error) {}
 	}
-	return &Server{logErr: logErr, observed: map[string]string{}}
+	return &Server{logErr: logErr, observed: map[string]observation{}}
 }
 
 // HandlePacket processes one inbound UDP payload. It returns the response
@@ -89,9 +90,7 @@ func (s *Server) HandlePacket(data []byte, addr *net.UDPAddr) (resp []byte, hand
 	// USERNAME. Public STUN semantics: no authentication, just discovery.
 	var username stun.Username
 	if uerr := username.GetFrom(msg); uerr == nil && validDeviceID(string(username)) {
-		s.mu.Lock()
-		s.observed[string(username)] = addr.String()
-		s.mu.Unlock()
+		s.record(string(username), addr.String(), time.Now())
 	}
 	xor := stun.XORMappedAddress{IP: addr.IP, Port: addr.Port}
 	mapped := stun.MappedAddress{IP: addr.IP, Port: addr.Port}
@@ -110,12 +109,40 @@ func ConeTestEcho() []byte { return []byte(coneTestMarker) }
 // IsConeEcho reports whether data is the cone-test marker.
 func IsConeEcho(data []byte) bool { return string(data) == coneTestMarker }
 
+// The public STUN interface also receives browser usernames. Bound both
+// memory and cleanup work, and let legitimate devices refresh at capacity.
+const maxObservations = 8192
+
+type observation struct {
+	address string
+	expires time.Time
+}
+
+func (s *Server) record(id, addr string, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !now.Before(s.nextSweep) {
+		for k, v := range s.observed {
+			if !now.Before(v.expires) {
+				delete(s.observed, k)
+			}
+		}
+		s.nextSweep = now.Add(time.Minute)
+	}
+	if _, ok := s.observed[id]; ok || len(s.observed) < maxObservations {
+		s.observed[id] = observation{addr, now.Add(12 * time.Minute)}
+	}
+}
+
 // Observed returns the latest observed address for a device.
 func (s *Server) Observed(deviceID string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a, ok := s.observed[deviceID]
-	return a, ok
+	if !ok || !time.Now().Before(a.expires) {
+		return "", false
+	}
+	return a.address, true
 }
 
 // Forget drops the observation for a device.

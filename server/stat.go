@@ -47,9 +47,9 @@ type AppStatView struct {
 type Stats struct {
 	mu     sync.Mutex
 	apps   map[string]*AppStat
-	device map[string]map[string]string // deviceID → appID → raw state json
-	web    map[string]*WebStatAcc       // appID → browser direct stats
-	paths  map[string]*PathInfo         // deviceID → connectivity info
+	device map[string]map[string]string    // deviceID → appID → raw state json
+	web    map[string]*WebStatAcc          // appID → browser direct stats
+	paths  map[string]*PathInfo            // deviceID → connectivity info
 	peers  map[string][]protocol.PeerState // deviceID → direct-link states
 }
 

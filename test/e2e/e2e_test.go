@@ -215,9 +215,17 @@ func TestPrivateAccess(t *testing.T) {
 		t.Fatal("missing app id")
 	}
 
+	denied := map[string]any{"device_id": visitorDev, "target_device_id": provider, "target_app_id": appID(app), "local_port": freePort(t)}
+	env.mustAPI("POST", "/api/visitors", denied, 403)
+	denied["secret"] = secret + "x"
+	env.mustAPI("POST", "/api/visitors", denied, 403)
+	denied["secret"] = secret
+	denied["local_port"] = 70000
+	env.mustAPI("POST", "/api/visitors", denied, 400)
 	// Create a visitor on the second device pointing at the private app.
 	vres := env.mustAPI("POST", "/api/visitors", map[string]any{
 		"device_id":        visitorDev,
+		"secret":           created["secret"],
 		"name":             "office access",
 		"target_device_id": provider,
 		"target_app_id":    appID(app),

@@ -21,6 +21,7 @@ const open = computed({
   set: (value: boolean) => emit('update:open', value),
 })
 
+const secret = ref('')
 const deviceId = ref('')
 const targetAppId = ref('')
 const name = ref('')
@@ -30,6 +31,7 @@ const submitting = ref(false)
 const error = ref('')
 
 watch(open, (isOpen) => {
+  secret.value = ''
   if (!isOpen) return
   deviceId.value = ''
   targetAppId.value = ''
@@ -53,7 +55,7 @@ function portValid(): boolean {
 }
 
 function canSubmit(): boolean {
-  return !!deviceId.value && !!targetAppId.value && portValid() && !submitting.value
+  return !!deviceId.value && !!targetAppId.value && secret.value.length >= 16 && portValid() && !submitting.value
 }
 
 async function submit(): Promise<void> {
@@ -70,6 +72,7 @@ async function submit(): Promise<void> {
     submitting.value = true
     try {
       await apiCreateVisitor({
+        secret: secret.value,
         device_id: deviceId.value,
         name: name.value.trim(),
         target_device_id: stcpApps.value.find((a) => a.id === targetAppId.value)?.device_id ?? '',
@@ -118,6 +121,11 @@ async function submit(): Promise<void> {
           {{ t('visitorForm.noStcpApps') }}
         </p>
         <p v-else class="hint">{{ t('visitorForm.targetHint') }}</p>
+      </div>
+
+      <div class="field">
+        <label for="vf-secret">{{ t('visitorForm.secretLabel') }}</label>
+        <input id="vf-secret" v-model="secret" type="password" class="input" autocomplete="off" maxlength="256" required />
       </div>
 
       <div class="grid-2">

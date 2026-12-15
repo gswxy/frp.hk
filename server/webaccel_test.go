@@ -142,4 +142,3 @@ func TestSDKAssetsEmbedded(t *testing.T) {
 		}
 	}
 }
-

@@ -550,11 +550,19 @@ func (pm *PublicManager) StartVhostServers() error {
 	return nil
 }
 
+type httpLimitedConn struct {
+	net.Conn
+	read  io.Reader
+	write io.Writer
+}
+
+func (c httpLimitedConn) Read(p []byte) (int, error)  { return c.read.Read(p) }
+func (c httpLimitedConn) Write(p []byte) (int, error) { return c.write.Write(p) }
+
 // httpHandler builds the Host-routed reverse proxy handler.
 func (pm *PublicManager) httpHandler(https bool) http.Handler {
-	// Only static SDK files are independent of the host. Signaling needs
-	// the matched app in the request context.
-	return pm.srv.webaccel.serveSDK(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	signaling := pm.srv.webaccel.serveSDK(pm.srv.HandleBrowserAPI(http.NotFound))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower(r.Host)
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
@@ -569,7 +577,7 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/.frphk/") {
 			if route.app.P2PEnabled && !route.app.P2PHideOrigin {
 				r = r.WithContext(context.WithValue(r.Context(), ctxKeyApp{}, route.app))
-				pm.srv.HandleBrowserAPI(http.NotFound)(w, r)
+				signaling(w, r)
 				return
 			}
 			http.NotFound(w, r)
@@ -612,13 +620,18 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 					if err != nil {
 						return nil, err
 					}
-					return newStatConn(stream, &route.stat.BytesIn, &route.stat.BytesOut), nil
+					c := newStatConn(stream, &route.stat.BytesIn, &route.stat.BytesOut)
+					lim := limiter.New(route.app.MaxMbps)
+					if lim == nil {
+						return c, nil
+					}
+					return httpLimitedConn{Conn: c, read: lim.Reader(c), write: lim.Writer(c)}, nil
 				},
 				DisableKeepAlives: true, // each request mux stream is single-use
 			},
 			FlushInterval: 100 * time.Millisecond, // stream responses (SSE etc.)
 			ModifyResponse: func(resp *http.Response) error {
-				if !inject || resp.StatusCode != http.StatusOK {
+				if !inject || resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Security-Policy") != "" || resp.ContentLength > 4<<20 {
 					return nil
 				}
 				ct := resp.Header.Get("Content-Type")
@@ -628,20 +641,28 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 				if resp.Header.Get("Content-Encoding") != "" {
 					return nil // compressed upstream: never re-write encoded bodies
 				}
-				body, err := io.ReadAll(io.LimitReader(resp.Body, (5<<20)+1))
-				_ = resp.Body.Close()
-				if err != nil || len(body) > 5<<20 {
-					// Too large or unreadable: pass through a closed body
-					// is not acceptable; serve an empty but valid stream.
-					resp.Body = io.NopCloser(bytes.NewReader(body))
+				body, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+				if err != nil {
+					_ = resp.Body.Close()
+					return err
+				}
+				if len(body) > 4<<20 {
+					resp.Body = struct {
+						io.Reader
+						io.Closer
+					}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
 					return nil
 				}
+				_ = resp.Body.Close()
 				out := injectScript(body)
 				if out == nil {
 					resp.Body = io.NopCloser(bytes.NewReader(body))
 					return nil
 				}
 				resp.Body = io.NopCloser(bytes.NewReader(out))
+				resp.ContentLength = int64(len(out))
+				resp.Header.Del("ETag")
+				resp.Header.Del("Content-MD5")
 				resp.Header.Set("Content-Length", fmt.Sprint(len(out)))
 				resp.Header.Del("Transfer-Encoding")
 				return nil
@@ -652,7 +673,7 @@ func (pm *PublicManager) httpHandler(https bool) http.Handler {
 			},
 		}
 		rp.ServeHTTP(w, r)
-	}))
+	})
 }
 
 // lookupHTTPRoute finds an HTTP app by exact domain or subdomain wildcard.

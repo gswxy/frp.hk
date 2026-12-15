@@ -219,6 +219,7 @@ export const en: Dict = {
     advRemotePort: 'Public port',
     advRemotePortHint: 'Leave empty to auto-assign a free port',
     advBandwidth: 'Bandwidth cap (Mbps)',
+    validationBandwidth: 'Use a whole number from 0 to 1,000,000 Mbps',
     advBandwidthHint: 'Leave empty for no limit',
     advHealth: 'Health check',
     advHealthHint: 'Probe the local app regularly; stop forwarding while it is down',
@@ -256,6 +257,7 @@ export const en: Dict = {
     editHint: 'Changes are pushed to the device automatically.',
   },
   visitorForm: {
+    secretLabel: 'Access key shown when the app was created',
     title: 'New private entry',
     subtitle: 'Open an entry on a device to reach an invite-only app on another device.',
     deviceLabel: 'Entry device',
