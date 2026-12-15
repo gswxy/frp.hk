@@ -1,0 +1,983 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FRP.HK · Beyond Reverse Proxy.</title>
+  <meta name="description" content="Self-host port forwarding, private access and device networking with FRP.HK Hybrid Kernel.">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box }
+    :root {
+      font-family: Inter, "Segoe UI", Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      font-synthesis: none;
+      background: var(--paper);
+      color: var(--ink);
+      -webkit-text-size-adjust: 100%;
+      scroll-behavior: smooth;
+    }
+    :root:lang(en) [lang="zh-CN"], :root:lang(zh) [lang="en"] { display:none }
+    body, h1, h2, h3, p, figure, dl, dd { margin: 0 }
+    button, a { color: inherit; font: inherit; text-decoration: none; touch-action: manipulation }
+    button { border: 0; background: none; cursor: pointer; padding: 0 }
+    a:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outline-offset: 5px }
+    header, nav, .brand, .link, .language, .download, .dialog-head, footer {
+      display: flex;
+      align-items: center;
+    }
+    header, .dialog-head, footer { justify-content: space-between }
+    header { border-bottom: 1px solid var(--rule) }
+    .brand { flex-shrink: 0 }
+    .wordmark { font-weight: 900; letter-spacing: -.015em; line-height: 1 }
+    .kernel { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; color: var(--muted) }
+    .kernel, .language { position: relative }
+    .kernel::before, .language::before {
+      content: "";
+      position: absolute;
+      inset-inline-start: 0;
+      height: 1.1em;
+      top: 50%;
+      transform: translateY(-50%);
+      border-left: 1px solid currentColor;
+      opacity: .6;
+    }
+    nav { white-space: nowrap }
+    .language, nav .link { min-height: 44px }
+    .link { display: inline-flex; gap: .32em; line-height: 1.25 }
+    .link:hover, .language:hover { color: var(--accent); text-decoration: underline; text-underline-offset: .25em }
+    .icon { width: 1.24em; height: 1.24em }
+    .arrow { width: 1em; height: 1em }
+    .download {
+      display: inline-flex;
+      justify-content: center;
+      gap: .65em;
+      width: max-content;
+      min-height: 48px;
+      padding: .68em 1.25em;
+      background: var(--accent);
+      color: var(--paper);
+      font-weight: 700;
+      line-height: 1.1;
+      letter-spacing: -.022em;
+      border-radius: .36em;
+      transition: transform .16s ease, background-color .16s ease;
+    }
+    .download:hover { background: var(--hover); transform: translateY(-2px) }
+    .download:active { transform: translateY(1px) }
+    .note { color: var(--muted); line-height: 1.5 }
+    h1 { text-wrap: balance }
+    h1 span span { color: var(--accent) }
+    footer { flex-wrap: wrap; gap: 1em; color: var(--muted); line-height: 1.5; border-top: 1px solid var(--rule) }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+    html:has(dialog[open]) { overflow: hidden; scrollbar-gutter: stable }
+    dialog {
+      width: min(580px, 94vw);
+      max-width: none;
+      max-height: 90dvh;
+      background: var(--paper);
+      color: var(--ink);
+      padding: clamp(18px, 4vw, 36px);
+      border-radius: 16px;
+      border: 1px solid var(--rule);
+      font-size: 1rem;
+    }
+    dialog::backdrop { background: rgb(3 13 33 / .7) }
+    .dialog-head { border-bottom: 1px solid var(--rule); padding-bottom: 12px }
+    .dialog-head h2 { font-size: 1.75rem; letter-spacing: -.04em }
+    .dismiss { display: grid; place-items: center; width: 44px; height: 44px; border: 1px solid var(--rule); border-radius: 50% }
+    .dismiss:hover { border-color: var(--accent); color: var(--accent) }
+    ol { padding-inline-start: 1.4em; color: var(--muted); line-height: 1.6; overflow-wrap: anywhere }
+    li { margin: 1.4em 0; padding-inline-start: .4em }
+    li h3 { color: var(--ink); font-size: 1.1em; margin-bottom: 4px }
+    li::marker, dialog a { color: var(--accent); font-weight: 700 }
+    code { font-family: Consolas, monospace; color: var(--ink); font-size: .94em }
+    pre { padding: .55em 1em; border-left: 2px solid var(--accent); background: var(--code); white-space: pre-wrap }
+    @media (max-width: 660px) {
+      dialog { font-size: .95rem }
+      ol { line-height: 1.5 }
+      li { margin: 1em 0 }
+      pre { margin-block: .65em }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      :root { scroll-behavior: auto }
+      .download { transition: none }
+    }
+
+    :root {
+      --paper: #010914;
+      --ink: #f9fbff;
+      --muted: #bdcfe3;
+      --accent: #80fac5;
+      --hover: #b0ffdc;
+      --rule: #36536c;
+      --code: #0b1b2c;
+      --unit: min(1vw,16px);
+      color-scheme: dark;
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    }
+    body {
+      min-height: 100svh;
+      background: radial-gradient(ellipse 41% 66% at 72% 40%, #04254c 0%, #001427 48%, transparent 95%),
+                  linear-gradient(100deg,#010711 24%, #020c1a 75%,#010916);
+      display: flex;
+      flex-direction: column;
+      overflow-x: clip;
+    }
+    header, main, footer { width: min(92%,1472px); margin-inline: auto }
+    header { position: relative; z-index: 1; min-height: clamp(68px,5.5vw,90px) }
+    nav { gap: 2em; font-weight: 500; font-size: clamp(15px,1.32vw,21px) }
+    .language { gap: .48em; padding-left: 1.5em; min-width: 5.4em }
+    .mark { width: 1.74em; height: 1.15em; margin-right: .36em }
+    .brand { font-size: clamp(26px,2.48vw,40px); letter-spacing: -.02em }
+    .wordmark { font-family: "Arial Black", "Segoe UI", Arial, sans-serif; font-weight: 900; letter-spacing: -.046em }
+    .kernel { font-size: .65em; font-family: inherit; color: #9bb6d1; margin-left: 1.1em; padding-left: 1.1em; letter-spacing: -.01em }
+    .kernel::before { height: 1.28em }
+    main { margin-block: auto }
+    .hero { position: relative; isolation: isolate; display: flex; align-items: center; height: calc(45.5 * var(--unit)) }
+    .intro { margin-left: .7%; position: relative; z-index: 1; padding-top: calc(2 * var(--unit)); pointer-events: none }
+    .intro > * { width: fit-content; pointer-events: auto }
+    h1 {
+      font-size: calc(6.55 * var(--unit));
+      line-height: .98;
+      font-weight: 700;
+      letter-spacing: -.026em;
+      -webkit-text-stroke: .012em;
+      font-family: "Segoe UI", -apple-system, "Helvetica Neue", Arial, sans-serif;
+      text-wrap: nowrap;
+    }
+    h1:lang(zh) { font-family: inherit; font-size: calc(5.7 * var(--unit)); letter-spacing: -.01em; line-height: 1.15; -webkit-text-stroke: 0 }
+    h1 span span {
+      color: #66dfdd;
+      -webkit-text-stroke: 0;
+      background: linear-gradient(110deg,#38b9ff 8%,#4ecbff 39%,#70fcc5 85%);
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+      padding-right: .05em;
+    }
+    .subhead { font-family: "Segoe UI",Arial,sans-serif; color: #b6cbe2; font-size: calc(2.05 * var(--unit)); line-height: 1.35; font-weight: 500; margin: .86em 0 1.78em; letter-spacing: .004em }
+    .actions { display: flex; align-items: center; gap: 1.95em; font-size: clamp(17px,1.73vw,28px) }
+    .download { font-size: 1.05em; padding: .64em 1.44em .71em; gap: .56em; font-weight: 750; border-radius: .52em }
+    .actions .guide { min-height: 44px; font-weight: 550; letter-spacing: -.02em }
+    .note { font-size: clamp(13px,1.23vw,19px); margin-top: 1.12em }
+    .scene {
+      position: absolute;
+      right: 0;
+      width: 55.8%;
+      aspect-ratio: 1.04;
+      top: 49.5%;
+      transform: translateY(-50%);
+    }
+    #globe, .poster { position: absolute; inset: 0; width: 100%; height: 100%; display: block; mask-image: radial-gradient(ellipse 50% 46%,#000 89%,transparent 100%) }
+    #globe { cursor: grab; touch-action: pan-y; user-select: none }
+    #globe:active { cursor: grabbing }
+    #globe:focus-visible { outline: 2px solid var(--accent); outline-offset: -10%; border-radius: 50% }
+    .ready .poster { display: none }
+    .controls { display: none; position: absolute; bottom: 6.8%; right: 0; font-size: clamp(13px,1.12vw,17px) }
+    .ready .controls { display: flex; align-items: center; gap: 1em }
+    #motion { display: grid; place-items: center; border: 1.4px solid #cedef1; border-radius: 50%; width: 2.13em; height: 2.13em; position: relative }
+    #motion::after { content: ""; position: absolute; inset: -6px; border-radius: 50% }
+    #motion:hover { color: var(--accent); border-color: var(--accent); background: #102e3b }
+    #motion svg { height: 1.14em; width: 1.14em; fill: currentColor }
+    #motion[aria-pressed="true"] .play, #motion[aria-pressed="false"] .pause { display: none }
+    .hint { padding-left: 1.1em; border-left: 1px solid #afc4da; color: #d5e3ef; line-height: 1.1 }
+    .features { display: grid; grid-template-columns: 35.4% 35.1% 29.5%; padding: 4.05% .65% 4.8%; border-top: 1px solid var(--rule) }
+    .features section { display: flex; gap: 1.7em; align-items: center; font-size: clamp(14px,1.25vw,20px) }
+    .features svg { color: var(--accent); width: 3.12em; height: 3.12em; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
+    .features h2 { font-size: 1.51em; font-weight: 760; line-height: 1.2; letter-spacing: -.023em }
+    .features p { margin-top: .48em; line-height: 1.4; color: #d0deec }
+    footer { font-size: clamp(14px,1.22vw,20px); padding: 1.3em 0 2.8em }
+    footer .link { color: var(--ink); font-weight: 500 }
+    dialog { background: linear-gradient(130deg,#0b1d30, #04101f); box-shadow: 0 28px 80px #0009 }
+    dialog::backdrop { backdrop-filter: blur(9px); background: #020813ad }
+    dialog dl div { padding-top: 1.45em }
+    dialog dt { color: var(--accent); font-size: 1.1em }
+    dialog dt::before { display: none }
+    dialog dd { color: var(--muted); margin-top: .43em; line-height: 1.52 }
+    dialog .releases { margin-top: 1.6em; color: var(--accent) }
+    @media (max-width: 1080px) {
+      .features section { gap: 1.05em }
+      .features svg { width: 2.7em; height: 2.7em }
+      .features h2 { font-size: 1.4em }
+      .features p { padding-right: 1em }
+      .actions { gap: 1.36em }
+      .hero { height: 50vw }
+      .scene { top: 49% }
+      .intro { padding-top: 1vw }
+      .subhead { font-size: 2vw; margin-bottom: 1.5em }
+      footer { padding-bottom: 2em }
+    }
+    @media (max-width: 800px) {
+      header, main, footer { width: min(89%,640px) }
+      body { background: radial-gradient(ellipse 68% 43% at 50% 54%, #06254a, transparent 95%),#010914 }
+      header { min-height: 64px }
+      nav { gap: 1.3em; font-size: .94rem }
+      .kernel { display: none }
+      .language { padding-left: 1.1em; min-width: auto }
+      .language::before { display: block }
+      .hero { display: block; height: auto; text-align: center }
+      .intro { padding-top: min(10.5vw,64px); margin: 0 }
+      .intro > * { margin-inline: auto }
+      h1 { font-size: min(11.95vw,74px); letter-spacing: -.026em }
+      h1:lang(zh) { font-size: min(10.6vw,65px) }
+      .subhead { font-size: clamp(14px,4.44vw,24px); margin: .95em auto 1.62em }
+      .actions { font-size: clamp(15px,4vw,21px); gap: 1.68em }
+      .download { padding-inline: 1.1em }
+      .note { font-size: clamp(12px,3.18vw,16px); margin-top: .8em }
+      .scene { position: relative; width: 111%; left: -5.5%; transform: none; margin: .55em 0 2em; top: auto }
+      .controls { bottom: -1%; right: 5%; font-size: 13px }
+      #motion { width: 2.5em; height: 2.5em }
+      .features { grid-template-columns: 1fr; padding: 1em 0 }
+      .features section { padding: 1.12em .15em; gap: 1.28em; font-size: clamp(14px,3.35vw,17px) }
+      .features p { padding-right: 0; margin-top: .26em }
+      .features svg { height: 2.5em; width: 2.5em }
+      .features h2 { font-size: 1.3em }
+      footer { justify-content: center; padding: 1.38em 0; text-align: center; gap: .15em; font-size: .82rem; flex-direction: column-reverse }
+      footer .link { min-height: 42px }
+    }
+    @media (max-width: 530px) {
+      .brand { font-size: clamp(20px,5.76vw,26px) }
+      nav { gap: 1em; font-size: clamp(13px,3.5vw,15px) }
+      nav .guide { display: none }
+      .language { padding-left: 1em; gap: .4em }
+    }
+    @media (max-width: 355px) {
+      .language svg { display: none }
+      .actions { gap: 1em; font-size: 14px }
+      .note { font-size: 11px }
+    }
+    @media (forced-colors: active) {
+      h1 span span { -webkit-text-fill-color: currentColor }
+      .download { border: 1px solid currentColor }
+    }
+  </style>
+</head>
+<body id="top">
+  <header>
+    <a class="brand" href="#top">
+      <svg aria-hidden="true" viewBox="0 0 60 40" class="mark">
+        <defs><linearGradient id="f" x2="0.55" y2="1"><stop stop-color="#6affdd"/><stop offset="1" stop-color="#27a1ff"/></linearGradient></defs>
+        <path fill="url(#f)" d="M26 1H60L52 12H18ZM15 17H47L39 27H23L14 39H0Z"/>
+      </svg>
+      <span class="wordmark">FRP.HK</span>
+      <span class="kernel">Hybrid Kernel</span>
+    </a>
+    <nav>
+      <button class="link guide" type="button" aria-haspopup="dialog"><span lang="en">Quick start</span><span lang="zh-CN">快速上手</span></button><a class="link releases" href="https://github.com/gswxy/frp.hk">GitHub <svg class="arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M7 5h12v12"/></svg></a>
+      <button type="button" class="language">
+        <svg viewBox="0 0 24 24" class="icon" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6">
+          <circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.4" ry="10"/><path d="M3 8.5h18M3 15.5h18"/>
+        </svg><span lang="en">中文</span><span lang="zh-CN">English</span></button>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div class="intro">
+        <h1><span lang="en">Beyond<br>Reverse <span>Proxy.</span></span><span lang="zh-CN">源于穿透，<br>不止于<span>穿透。</span></span></h1>
+        <p class="subhead"><span lang="en">Next-generation self-hosted networking.</span><span lang="zh-CN">新一代自托管网络引擎。</span></p>
+        <div class="actions">
+          <a class="download" href="https://github.com/gswxy/frp.hk/releases"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v13m-6-6 6 6 6-6M3 15v6h18v-6"/></svg><span lang="en">Get FRP.HK</span><span lang="zh-CN">下载 FRP.HK</span></a>
+          <button class="link guide" type="button" aria-haspopup="dialog">
+            <span lang="en">Quick start</span><span lang="zh-CN">快速上手</span>
+            <svg class="arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M3 12h18m-7-7 7 7-7 7"/></svg>
+          </button>
+        </div>
+        <p class="note"><span lang="en">GitHub Releases · Alpha draft, not yet published.</span><span lang="zh-CN">GitHub Releases · Alpha 版仍为草稿，尚未发布。</span></p>
+      </div>
+      <figure class="scene">
+        <img class="poster" src="signal.webp" alt="">
+        <canvas tabindex="0" id="globe" role="img" aria-labelledby="globe-title" aria-describedby="globe-help"></canvas>
+        <figcaption class="controls">
+          <button id="motion" type="button" aria-pressed="true" aria-controls="globe">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path class="pause" d="M6 4h4v16H6zm8 0h4v16h-4z"/><path class="play" d="M7 3l14 9-14 9z"/></svg>
+            <span class="sr-only"><span lang="en">Animate globe</span><span lang="zh-CN">地球动画</span></span>
+          </button>
+          <span class="hint"><span lang="en">Drag to rotate</span><span lang="zh-CN">拖动旋转</span></span>
+        </figcaption>
+        <span class="sr-only" id="globe-title"><span lang="en">Interactive 3D globe showing illustrative network routes</span><span lang="zh-CN">交互式三维地球，展示网络路径示意</span></span>
+        <span class="sr-only" id="globe-help"><span lang="en">Drag or use the arrow keys to rotate. Press Space to pause or play, Home to reset.</span><span lang="zh-CN">拖动或使用方向键旋转，空格键暂停或播放，Home 键复位。</span></span>
+      </figure>
+    </div>
+    <div class="features">
+      <section>
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="m1 10 15-8 15 8-15 8-15-8Zm0 6 15 8 15-8M1 22l15 8 15-8"/></svg>
+        <div>
+          <h2><span lang="en">Public forwarding</span><span lang="zh-CN">公网转发</span></h2>
+          <p><span lang="en">Expose HTTP, TCP and UDP services.</span><span lang="zh-CN">发布 HTTP、TCP 和 UDP 服务。</span></p>
+        </div>
+      </section>
+      <section>
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 1 4 6v10q0 8 12 15 12-7 12-15V6L16 1ZM10 16l4 4 8-9"/></svg>
+        <div>
+          <h2><span lang="en">Private access</span><span lang="zh-CN">私有访问</span></h2>
+          <p><span lang="en">Connect invited devices with STCP.</span><span lang="zh-CN">通过 STCP 连接受邀设备。</span></p>
+        </div>
+      </section>
+      <section>
+        <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="6" r="4.5"/><circle cx="5" cy="24" r="4.5"/><circle cx="27" cy="24" r="4.5"/><path d="m7.5 20 6-10m5 0 6 10"/></svg>
+        <div>
+          <h2><span lang="en">Mesh networking</span><span lang="zh-CN">虚拟组网</span></h2>
+          <p><span lang="en">Direct paths with relay fallback.</span><span lang="zh-CN">设备优先直连，失败时回退到中继。</span></p>
+        </div>
+      </section>
+    </div>
+  </main>
+  <footer>
+    <p><span lang="en">Independent project. Unaffiliated with upstream frp.</span><span lang="zh-CN">FRP.HK 是独立项目，与原版 frp 无隶属关系。</span></p>
+    <button id="status-open" type="button" class="link" aria-haspopup="dialog"><span lang="en">Project status</span><span lang="zh-CN">项目进展</span><svg class="arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M7 5h12v12"/></svg></button>
+  </footer>
+
+  <dialog id="guide" aria-labelledby="guide-title">
+    <div class="dialog-head">
+      <h2 id="guide-title"><span lang="en">Quick start</span><span lang="zh-CN">快速上手</span></h2>
+      <form method="dialog"><button class="dismiss"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 5 14 14M5 19 19 5"/></svg><span class="sr-only"><span lang="en">Close</span><span lang="zh-CN">关闭</span></span></button></form>
+    </div>
+    <ol>
+      <li>
+        <h3><span lang="en">Start the server</span><span lang="zh-CN">启动服务端</span></h3>
+        <span lang="en">Once the alpha is published, download your platform’s binaries from GitHub Releases. On your server, keep the console on loopback and start the control service.</span><span lang="zh-CN">Alpha 版发布后，可从 GitHub Releases 下载对应平台的程序。将控制台限制在本机回环地址，再启动服务端。</span>
+        <pre><code>frphk-server run</code></pre>
+      </li>
+      <li>
+        <h3><span lang="en">Enroll a device</span><span lang="zh-CN">添加设备</span></h3>
+        <span lang="en">Open the console at <code>127.0.0.1:7400</code> on the server or through an SSH tunnel. Enter the setup code from the terminal and set a password. Choose <strong>Add device</strong>. Check the server address and certificate fingerprint, then run the one-time enrollment command on the device.</span><span lang="zh-CN">在服务器本机或通过 SSH 隧道访问 <code>127.0.0.1:7400</code>。输入终端里的初始化码并设置密码，选择<strong>添加设备</strong>。核对服务端地址与证书指纹，在设备上运行一次性绑定命令。</span>
+      </li>
+      <li>
+        <h3><span lang="en">Publish a service</span><span lang="zh-CN">发布服务</span></h3>
+        <span lang="en">Start the client, choose the device in the console and add an app. Try a test service first. For private access, choose STCP.</span><span lang="zh-CN">启动客户端，在控制台选择设备并添加应用。建议先选一个测试服务。仅供受邀设备访问时，请选择 STCP。</span>
+        <pre><code>frphk-client run</code></pre>
+      </li>
+    </ol>
+    <a class="link releases" href="https://github.com/gswxy/frp.hk/releases">GitHub Releases <svg class="arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M7 5h12v12"/></svg></a>
+  </dialog>
+
+  <dialog id="status" aria-labelledby="status-title">
+    <div class="dialog-head">
+      <h2 id="status-title"><span lang="en">Project status</span><span lang="zh-CN">项目进展</span></h2>
+      <form method="dialog"><button class="dismiss"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 5 14 14M5 19 19 5"/></svg><span class="sr-only"><span lang="en">Close</span><span lang="zh-CN">关闭</span></span></button></form>
+    </div>
+    <dl>
+      <div>
+        <dt><span lang="en">Alpha</span><span lang="zh-CN">Alpha 阶段</span></dt>
+        <dd><span lang="en">The GitHub release is still a draft. Public forwarding, STCP private access and mesh networking are implemented.</span><span lang="zh-CN">GitHub 发布版本仍为草稿。已实现公网转发、STCP 私有访问与虚拟组网。</span></dd>
+      </div>
+      <div>
+        <dt><span lang="en">Verified on Linux</span><span lang="zh-CN">Linux 实机验证</span></dt>
+        <dd><span lang="en">An 18 MiB transfer passed between Linux devices on separate networks using mesh IPs.</span><span lang="zh-CN">两台跨网 Linux 设备通过虚拟组网 IP 完成了 18 MiB 传输测试。</span></dd>
+      </div>
+      <div>
+        <dt><span lang="en">Experimental browser downloads</span><span lang="zh-CN">浏览器下载实验</span></dt>
+        <dd><span lang="en">Chrome fetched a 1 MiB file and a byte range from a device in Hangzhou over a WebRTC data channel. HTTP fallback also passed.</span><span lang="zh-CN">Chrome 通过 WebRTC 数据通道从杭州设备下载了 1 MiB 文件和指定字节区间，HTTP 回退测试也已通过。</span></dd>
+      </div>
+      <div>
+        <dt><span lang="en">Mobile clients</span><span lang="zh-CN">移动端</span></dt>
+        <dd><span lang="en">An Android ARM64 test APK has been built. The iOS and HarmonyOS ports are in progress. Testing on physical devices is still pending.</span><span lang="zh-CN">Android ARM64 测试 APK 已构建，iOS 和 HarmonyOS 正在适配中。移动端尚未完成真机验证。</span></dd>
+      </div>
+    </dl>
+    <a class="link releases" href="https://github.com/gswxy/frp.hk/releases">GitHub Releases <svg class="arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M7 5h12v12"/></svg></a>
+  </dialog>
+  <script>
+    const language = document.querySelector(".language");
+    const guide = document.querySelector("#guide");
+
+    language.addEventListener("click", () => {
+      const root = document.documentElement;
+      root.lang = root.lang === "en" ? "zh-CN" : "en";
+      document.title = root.lang === "en"
+        ? "FRP.HK · Beyond Reverse Proxy."
+        : "FRP.HK · 源于穿透，不止于穿透。";
+    });
+    for (const opener of document.querySelectorAll(".guide")) {
+      opener.addEventListener("click", () => guide.showModal());
+    }
+
+    document.querySelector("#status-open").addEventListener("click", () => document.querySelector("#status").showModal());
+
+    // One set of 3D coordinates drives both the animated and reduced-motion views.
+    // Natural Earth public-domain land, 1:110m. Rows go south to north in 0.6° steps.
+    // Every pair is a west/east coastline crossing, in tenths of a degree from 180°W.
+    // https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/
+    const land = [
+      [0,3600],
+      [0,3600],
+      [0,3600],
+      [0,3600],
+      [0,3600],
+      [0,3600],
+      [0,3600],
+      [0,306,324,3600],
+      [0,164,370,3600],
+      [7,19,33,48,63,118,300,3529,3545,3570],
+      [266,3493],
+      [267,1216,1222,3472],
+      [273,1206,1250,3442],
+      [263,1176,1291,1356,1375,3421],
+      [241,292,296,1117,1421,3411],
+      [327,1086,1147,1200,1261,1326,1486,3401],
+      [334,1041,1186,1204,1270,1363,1510,3408],
+      [184,208,312,1031,1292,1366,1503,3413],
+      [170,202,244,1020,1300,1364,1441,3453],
+      [168,178,226,1025,1309,1356,1443,3463],
+      [219,1060,1475,3442],
+      [217,224,259,263,304,1031,1501,3435],
+      [336,1097,1525,3435],
+      [337,1122,1588,3438],
+      [344,353,374,793,794,1155,1617,3446],
+      [427,677,678,696,796,1165,1637,3457],
+      [620,629,648,668,774,1186,1646,3475],
+      [529,545,575,588,611,612,768,822,848,955,993,1007,1010,1024,1068,1192,1639,3495],
+      [765,808,904,914,1116,1191,1658,3501],
+      [782,836,1056,1064,1078,1101,1127,1189,1679,3508],
+      [1050,1115,1128,1186,1688,2481,2516,3512],
+      [1080,1116,1123,1185,1729,1743,1821,2489,2523,3490],
+      [1082,1113,1118,1179,1860,1903,1921,2021,2043,2479,2532,3414],
+      [1083,1108,1115,1174,1877,1878,1974,1993,2102,2487,2538,3396],
+      [1085,1103,1116,1169,2128,2175,2199,2497,2578,3365],
+      [1123,1153,2135,2150,2216,2495,2584,3313,3340,3347],
+      [1125,1145,2247,2490,2600,3276],
+      [1123,1146,2280,2402,2439,2445,2616,3261],
+      [1127,1156,2307,2378,2674,2688,2804,2861,2886,2973,3016,3172,3185,3253],
+      [1138,1176,2316,2372,2679,2681,2816,2849,2914,2948,3137,3161],
+      [1152,1174,2826,2835,3150,3157],
+      [1160,1175],
+      [1181,1188],
+      [1203,1223],
+      [1220,1223],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [1108,1122],
+      [1086,1130,1130,1148],
+      [1074,1132],
+      [1064,1075,1080,1090,1093,1122],
+      [1057,1063,1067,1091,1097,1118],
+      [1056,1101],
+      [1049,1113,1189,1201,1202,1220],
+      [1049,1110,1199,1202,1212,1218],
+      [1048,1109],
+      [1045,1117],
+      [1045,1124,2487,2504],
+      [1044,1127,2488,2495],
+      [1046,1137],
+      [1048,1142],
+      [1057,1137],
+      [1045,1127,3482,3496],
+      [1052,1126,3465,3506],
+      [1054,1131,3469,3510],
+      [1055,1146,3476,3513],
+      [1068,1147,3484,3518],
+      [1070,1148,3260,3270,3498,3528],
+      [1057,1064,1072,1156,3256,3280,3507,3533],
+      [1059,1066,1071,1156,1158,1164,3254,3281,3513,3538],
+      [1060,1150,3251,3283,3517,3542],
+      [1061,1149,1161,1167,3247,3263,3265,3283,3521,3531,3537,3541,3548,3561],
+      [1062,1178,3528,3528,3552,3566],
+      [1064,1177,3549,3570],
+      [1068,1178,3538,3571],
+      [1066,1208,3233,3237,3257,3268,3546,3582],
+      [1065,1223,3209,3245,3250,3276,3547,3584],
+      [1064,1228,3201,3299,3547,3559],
+      [1069,1232,3199,3300,3544,3551,3553,3558],
+      [1071,1231,3196,3301,3540,3547],
+      [1074,1227,3188,3303,3535,3545],
+      [1076,1225,3170,3176,3184,3307,3530,3538],
+      [1079,1216,1230,1260,1992,2006,2958,2989,2992,2993,3152,3162,3174,3181,3182,3309,3528,3531],
+      [1081,1265,1983,2025,2029,2031,2042,2049,2056,2058,2950,3008,3017,3033,3152,3167,3177,3313],
+      [1083,1272,1982,2073,2957,3041,3147,3174,3179,3316],
+      [1085,1275,1980,2083,2957,3051,3142,3322],
+      [1085,1280,1982,2090,2958,3077,3132,3327],
+      [1084,1287,1981,2097,2956,3112,3113,3329],
+      [1083,1294,1977,2102,2953,3331],
+      [1086,1297,1973,2107,2951,3331],
+      [1086,1301,1970,2111,2950,3333],
+      [1085,1306,1966,2117,2948,3335],
+      [1087,1312,1963,2123,2946,3335],
+      [1090,1314,1957,2125,2941,3335],
+      [1091,1315,1953,2126,2940,3331],
+      [1092,1314,1951,2128,2936,3332],
+      [1092,1315,1950,2127,2936,2941,2942,3331],
+      [1093,1318,1948,2128,2252,2256,2940,3329],
+      [1094,1323,1946,2140,2240,2271,2937,3325],
+      [1095,1332,1945,2153,2238,2273,2934,3319],
+      [1096,1348,1944,2156,2237,2276,2936,3312],
+      [1097,1364,1944,2155,2235,2277,2938,3308],
+      [1098,1382,1943,2156,2233,2279,2937,2942,2942,3304,3306,3307],
+      [1098,1391,1941,2154,2233,2281,2941,2942,2946,3295,3458,3468],
+      [1099,1392,1936,2152,2235,2283,2957,3293,3450,3461],
+      [1099,1394,1933,2148,2240,2285,2967,2973,2975,3288,3444,3453],
+      [1099,1399,1930,2147,2244,2287,2989,3284],
+      [1098,1403,1928,2153,2245,2289,3011,3275],
+      [1097,1403,1925,2158,2242,2291,3016,3264],
+      [1095,1404,1920,2167,2240,2293,3021,3261],
+      [1086,1408,1918,2173,2240,2295,3023,3202,3202,3261,3573,3587],
+      [1080,1409,1917,2185,2242,2295,3024,3034,3038,3191,3210,3260],
+      [0,1,1068,1410,1917,2197,2244,2299,3029,3031,3036,3179,3212,3256,3474,3478,3589,3600],
+      [1058,1411,1918,2202,2257,2297,2301,2303,3043,3171,3214,3254,3472,3472],
+      [1048,1411,1920,2205,2268,2305,3047,3159,3216,3253,3466,3472],
+      [1041,1411,1921,2208,2276,2302,3052,3082,3095,3154,3216,3250,3466,3467],
+      [1037,1411,1923,2206,2280,2301,3061,3075,3096,3159,3216,3237],
+      [1037,1412,1925,2206,2285,2300,3101,3160,3216,3236],
+      [1033,1417,1929,2206,2289,2298,3103,3167,3217,3235],
+      [1029,1422,1934,2205,2290,2294,3110,3117,3117,3169,3217,3232],
+      [1026,1426,1937,2204,3126,3134,3220,3229],
+      [1023,1429,1937,2205,3221,3228],
+      [1020,1435,1935,2204,3299,3307,3415,3421],
+      [1017,1441,1932,2199,2996,3007,3036,3046,3276,3298],
+      [1014,1446,1929,2196,3040,3054,3225,3227,3269,3293,3397,3399,3411,3414],
+      [1011,1449,1931,2193,2944,2947,2969,2991,2999,3025,3051,3069,3206,3234,3264,3285,3407,3411],
+      [1007,1451,1931,2192,2905,2951,2979,2979,3029,3029,3178,3191,3191,3236,3261,3281,3391,3397],
+      [1004,1452,1929,2193,2871,2929,3183,3273,3383,3387],
+      [999,1451,1927,2194,2860,2924,3186,3270,3356,3357,3366,3370],
+      [990,1450,1922,2188,2858,2880,3141,3147,3184,3277,3297,3303,3350,3357],
+      [991,1448,1922,2188,2845,2858,3143,3147,3181,3266,3283,3314,3347,3352],
+      [988,1435,1919,2190,2839,2858,2995,3004,3023,3032,3173,3259,3300,3302,3311,3322,3346,3347],
+      [987,1424,1915,2194,2830,2859,2996,3004,3015,3026,3027,3030,3155,3254,3316,3323,3327,3331],
+      [991,1417,1910,2197,2824,2859,2947,2954,2961,2962,2996,3004,3013,3026,3129,3134,3142,3246,3325,3329],
+      [998,1408,1904,2201,2819,2861,2919,2927,2935,2963,2990,3003,3009,3024,3060,3071,3079,3106,3127,3153,3155,3228,3317,3323],
+      [1002,1377,1899,2202,2813,2858,2902,2965,2988,3008,3010,3021,3124,3144,3160,3213,3307,3313],
+      [991,1356,1894,2209,2809,2847,2901,2965,2992,3017,3122,3143,3167,3193],
+      [991,1350,1890,2218,2806,2845,2899,2966,2993,3024,3113,3142],
+      [994,1314,1318,1333,1888,2221,2803,2837,2893,2974,2995,3004,3018,3033,3107,3140],
+      [996,1314,1891,2226,2798,2836,2891,2975,2997,3001,3077,3080],
+      [999,1294,1893,2231,2792,2835,2890,2976,2999,3006,3034,3039,3076,3081,3084,3086],
+      [1002,1299,1895,2239,2790,2828,2890,2990,3004,3027,3036,3048,3074,3087],
+      [1011,1300,1894,2247,2788,2824,2832,2842,2892,2983,3049,3052,3075,3086],
+      [1014,1294,1896,2256,2782,2806,2824,2840,2912,2980,3079,3079],
+      [1021,1292,1897,2264,2775,2801,2815,2836,2914,2977],
+      [1025,1290,1897,2269,2772,2795,2812,2834,2932,2974],
+      [1028,1288,1890,2275,2764,2788,2807,2834,2937,2977],
+      [1026,1282,1717,1729,1857,1877,1885,2280,2758,2782,2806,2834,2942,2986],
+      [1026,1275,1707,1749,1763,1791,1853,2284,2754,2776,2803,2832,2949,2991],
+      [1026,1262,1699,1804,1849,2288,2803,2828,2957,2984,3052,3055],
+      [1026,1225,1691,2292,2601,2614,2802,2821,2963,2977,3042,3056,3062,3062],
+      [1024,1215,1682,2295,2599,2617,2797,2810,2967,2972,3021,3021,3039,3055,3060,3064],
+      [990,999,1018,1214,1673,2298,2598,2618,2794,2804,3021,3034,3041,3065],
+      [971,972,983,995,1016,1207,1669,2301,2574,2577,2597,2615,2782,2784,2788,2803,3025,3064],
+      [963,1003,1014,1026,1032,1193,1668,2303,2568,2582,2598,2612,2782,2801,2851,2853,2974,2976,3047,3063],
+      [961,977,1000,1018,1039,1082,1088,1192,1665,2306,2565,2591,2600,2608,2784,2792,2848,2861,2979,2985,3027,3033,3054,3062],
+      [944,951,953,971,1044,1080,1089,1181,1659,2307,2563,2591,2785,2792,2851,2868,2986,2990,3025,3036],
+      [942,965,1045,1084,1086,1140,1157,1175,1183,1191,1653,2241,2248,2310,2561,2599,2785,2794,2843,2875,2991,2996,3020,3021,3029,3034,3035,3040,3048,3052],
+      [943,962,1057,1083,1090,1115,1648,2236,2274,2310,2558,2599,2786,2796,2831,2885,2994,2996,3020,3030,3040,3041,3044,3050,3056,3058],
+      [936,963,1073,1087,1097,1103,1638,2228,2303,2311,2555,2599,2786,2798,2828,2892,3019,3023,3049,3056],
+      [930,964,1081,1087,1633,2233,2551,2600,2784,2800,2824,2892,3012,3013,3045,3054],
+      [923,965,1632,2228,2234,2251,2548,2602,2785,2801,2809,2893,3007,3015,3035,3042],
+      [904,965,1633,2221,2232,2270,2547,2603,2782,2893,3023,3029,3030,3039],
+      [884,967,1630,2216,2231,2288,2546,2602,2780,2892,3007,3032],
+      [876,967,1624,2209,2229,2296,2544,2601,2778,2890,3003,3007,3008,3016],
+      [870,965,1631,2200,2228,2315,2540,2601,2777,2889,3000,3015],
+      [828,843,862,911,939,945,947,953,1634,2193,2228,2322,2536,2603,2746,2757,2776,2884,2999,3017],
+      [812,916,1635,2191,2227,2327,2534,2621,2743,2766,2774,2877,3003,3023],
+      [793,917,1637,2189,2223,2351,2533,2623,2745,2871,3004,3025],
+      [783,917,1084,1087,1638,2186,2219,2354,2532,2632,2744,2866,3004,3022],
+      [765,854,861,919,921,922,1017,1033,1056,1090,1094,1099,1111,1114,1128,1143,1638,2180,2215,2366,2530,2639,2743,2862,2892,2897,3006,3018,3020,3023],
+      [758,840,886,924,1074,1113,1638,2174,2211,2372,2529,2645,2739,2858,2886,2904],
+      [240,252,749,836,893,925,1071,1101,1636,2172,2209,2377,2528,2651,2736,2858,2888,2908],
+      [241,246,744,833,895,926,1025,1057,1637,2171,2203,2378,2528,2664,2729,2862,2902,2902],
+      [235,240,745,828,895,930,1022,1050,1633,2170,2196,2386,2528,2670,2724,2867,2897,2906],
+      [220,223,747,826,906,932,1014,1033,1630,2171,2191,2391,2500,2525,2526,2670,2721,2877,2898,2908],
+      [205,206,744,823,950,959,997,1025,1630,2169,2190,2396,2494,2690,2696,2697,2701,2703,2719,2928],
+      [742,821,957,970,980,1006,1016,1017,1636,2163,2191,2398,2496,2706,2716,2938,2939,2945,3004,3010],
+      [698,705,737,822,975,994,1637,2155,2188,2391,2490,2964,3002,3013],
+      [694,703,732,823,1640,2155,2185,2383,2482,2974,3002,3015],
+      [686,693,724,823,1019,1025,1645,2154,2175,2316,2342,2368,2473,2983,3006,3017],
+      [678,692,718,824,1017,1022,1651,2149,2172,2307,2308,2315,2348,2364,2469,2989,3011,3019],
+      [678,689,709,827,987,997,1652,2145,2170,2304,2308,2316,2355,2363,2390,2994],
+      [676,686,706,827,981,999,1026,1029,1655,2141,2165,2302,2312,2313,2361,2364,2373,2998],
+      [663,665,666,683,702,826,978,999,1010,1022,1025,1028,1663,2138,2162,2301,2339,2352,2371,3002],
+      [654,677,696,826,974,998,1666,2135,2157,2294,2329,3006],
+      [656,672,691,829,971,995,1672,2132,2137,2142,2153,2287,2315,3010],
+      [658,668,682,838,973,994,1687,2129,2131,2145,2148,2284,2311,3018],
+      [653,664,678,848,971,991,1696,2126,2128,2146,2149,2282,2307,3020],
+      [644,657,674,861,870,906,947,950,965,988,1702,2123,2125,2281,2304,3021],
+      [640,653,671,908,923,927,939,986,1704,1990,1991,2289,2290,3014],
+      [637,652,668,985,1702,1976,2000,2088,2090,3018],
+      [634,651,663,987,1703,1956,1999,2068,2104,2113,2145,3019,3102,3114],
+      [631,992,1706,1953,2000,2038,2148,3015,3104,3116],
+      [628,1000,1708,1940,2008,2025,2149,3011,3098,3118],
+      [624,1009,1715,1911,2152,3007,3094,3118,3124,3133,3141,3143],
+      [615,1017,1727,1903,2155,3004,3106,3119,3128,3147,3151,3163],
+      [595,1026,1733,1904,2159,3000,3065,3074,3114,3143,3151,3171],
+      [593,1039,1737,1908,2046,2062,2123,2140,2159,2993,3064,3091,3123,3201],
+      [587,1043,1740,1749,1788,1909,2037,2037,2161,2998,3066,3095,3144,3148,3158,3207],
+      [582,1042,1738,1750,1805,1906,2094,2104,2122,2141,2158,3008,3063,3095,3161,3206],
+      [578,1040,1711,1712,1719,1722,1735,1781,1858,1877,1879,1902,1906,1911,1945,1952,2016,2029,2075,2308,2334,3024,3069,3094,3165,3173,3175,3209],
+      [575,1037,1041,1043,1712,1788,1927,1952,2014,2034,2071,2296,2338,2989,3002,3017,3064,3092,3184,3210],
+      [571,1033,1036,1037,1041,1047,1712,1795,1926,1929,1944,1955,1957,1962,2012,2040,2065,2290,2338,2980,3047,3087,3193,3210],
+      [565,1035,1037,1049,1705,1801,1959,1965,2008,2033,2066,2289,2338,2976,3052,3082,3197,3214],
+      [562,1045,1047,1054,1705,1797,1884,1897,1959,1971,2003,2032,2064,2293,2331,2991,3015,3023,3053,3075,3200,3219],
+      [560,1059,1710,1800,1884,1897,1955,1965,1982,1983,2000,2028,2067,2295,2333,2996,3016,3041,3043,3078,3200,3219],
+      [557,1058,1711,1805,1883,1898,1948,1981,1994,2039,2061,2069,2088,2301,2328,3006,3021,3090,3199,3217],
+      [558,1068,1076,1078,1712,1813,1890,1893,1937,1970,1994,2088,2092,2110,2112,2178,2195,2195,2206,2292,2346,3097,3202,3215],
+      [558,1101,1710,1828,1887,1894,1921,1961,1995,2081,2123,2160,2216,2287,2325,2329,2339,3098,3199,3211],
+      [557,1092,1710,1830,1886,1895,1913,1947,1988,2078,2216,2281,2326,3108,3199,3214,3225,3235],
+      [555,1092,1707,1831,1892,1894,1905,1939,1974,2078,2211,2276,2321,3116,3128,3137,3200,3240],
+      [558,1097,1715,1751,1782,1871,1903,1936,1960,2083,2199,2276,2312,3150,3214,3255],
+      [559,1113,1139,1155,1786,1883,1895,1926,1953,2086,2190,2272,2307,3156,3215,3242,3248,3254],
+      [560,1128,1143,1169,1787,1923,1950,2088,2134,2147,2175,2268,2313,3163,3217,3229],
+      [561,1190,1787,1923,1937,2096,2126,2164,2169,2273,2316,2328,2330,3170,3219,3223],
+      [561,1164,1185,1202,1788,2102,2135,2150,2179,2287,2332,3177],
+      [560,1154,1158,1166,1190,1195,1783,2107,2117,2155,2179,2295,2331,3183,3220,3225,3231,3235],
+      [558,574,574,1092,1099,1152,1243,1249,1259,1271,1777,2182,2191,3187,3219,3233],
+      [556,571,576,1100,1106,1150,1207,1257,1259,1273,1765,3193,3220,3227],
+      [554,558,575,1107,1113,1152,1211,1270,1755,3199,3220,3227],
+      [543,562,572,1113,1129,1155,1213,1264,1767,1767,1783,3202,3219,3230],
+      [532,551,560,1127,1162,1176,1219,1245,1254,1257,1781,1787,1795,3204,3221,3244],
+      [519,544,549,1135,1181,1185,1222,1234,1238,1240,1744,1750,1813,3205,3222,3240],
+      [516,520,531,1207,1226,1239,1750,1787,1815,3206,3222,3237],
+      [523,999,1003,1223,1233,1244,1761,1814,1831,3206,3220,3234,3366,3372],
+      [521,990,1010,1238,1701,1721,1748,1812,1840,3211,3216,3232,3364,3382],
+      [480,485,516,984,1014,1243,1706,1734,1756,1816,1844,3214,3216,3233,3362,3384],
+      [475,480,508,980,1012,1243,1707,1739,1753,1803,1847,3213,3217,3231,3360,3394],
+      [468,481,505,977,1010,1235,1704,1738,1770,1800,1872,1880,1884,3205,3225,3229,3359,3402],
+      [495,976,1007,1228,1710,1741,1767,1797,1886,1909,1922,1930,1956,3169,3224,3227,3357,3404],
+      [158,175,493,977,1010,1221,1721,1737,1751,1787,1885,1899,1919,1922,2000,3154,3356,3421],
+      [174,192,480,945,1024,1200,1744,1746,1753,1782,1881,1897,1910,1926,1929,1942,2012,3164,3355,3418],
+      [195,216,478,925,1031,1188,1744,1770,1881,1903,1906,1907,1923,1924,1927,1946,2011,3174,3357,3421],
+      [206,226,472,914,1034,1184,1739,1776,1882,1903,1923,1962,2011,3183,3359,3431],
+      [217,236,254,273,464,876,1033,1183,1740,1779,1896,1906,1919,1965,2015,2030,2042,3193,3367,3432],
+      [224,251,265,274,460,872,1028,1177,1743,1763,1915,1966,2043,3203,3373,3420],
+      [208,211,226,262,422,869,1020,1120,1131,1172,1749,1769,1859,1887,1912,1968,2036,3213,3390,3423],
+      [180,264,410,853,1018,1107,1141,1165,1855,1897,1908,1980,2034,3229,3313,3347,3398,3431],
+      [180,267,282,303,393,854,1025,1105,1146,1160,1853,1985,2084,3343,3408,3435],
+      [130,143,152,277,284,319,348,855,1024,1104,1154,1154,1347,1367,1852,1984,2024,2057,2085,3350,3418,3480,3495,3507],
+      [147,285,292,858,1022,1104,1317,1370,1851,1976,2014,3359,3399,3409,3431,3520],
+      [139,863,1021,1083,1307,1374,1851,1972,2015,3372,3395,3423,3439,3533],
+      [143,870,997,1007,1019,1071,1127,1138,1303,1375,1852,1975,2013,3430,3442,3558],
+      [151,879,964,981,1098,1129,1149,1150,1297,1372,1862,1978,2011,3594],
+      [95,113,173,893,943,952,1080,1119,1126,1153,1288,1384,1881,1991,2017,3589],
+      [192,898,934,965,971,995,1075,1150,1282,1391,1578,1631,1894,2004,2026,2169,2170,3584],
+      [56,74,147,157,167,175,187,922,937,982,1016,1052,1057,1145,1278,1393,1578,1653,1905,2013,2039,2149,2169,3576],
+      [0,2,39,75,131,929,939,961,1019,1129,1158,1162,1277,1397,1578,1663,1913,2013,2054,2149,2171,2173,2201,3600],
+      [0,3,12,95,120,935,941,945,1058,1119,1144,1171,1269,1417,1558,1654,1921,2022,2048,2148,2202,3600],
+      [0,94,143,163,181,941,951,956,1060,1124,1134,1179,1264,1446,1567,1581,1631,1654,1929,2139,2166,2201,2217,2233,2241,2514,2526,3600],
+      [0,50,55,82,170,980,1068,1173,1266,1461,1936,2211,2243,2258,2279,2521,2540,3600],
+      [0,43,157,709,714,839,840,922,931,987,1028,1048,1072,1157,1263,1469,1944,2210,2238,2256,2281,2529,2546,3600],
+      [0,27,144,653,717,755,815,839,853,918,938,981,1032,1046,1066,1134,1268,1482,1954,2197,2240,2264,2306,2347,2347,2485,2485,2535,2547,3600],
+      [0,8,136,653,665,696,730,742,856,894,898,918,944,988,1043,1113,1284,1530,1967,2177,2331,2343,2382,2391,2407,2466,2490,2531,2547,3496,3496,3600],
+      [166,414,443,606,637,776,805,840,854,895,944,983,1035,1129,1265,1266,1290,1551,1981,2138,2404,2446,2481,2526,2537,3484,3505,3589],
+      [172,377,484,507,513,535,551,556,628,790,814,827,841,880,961,1006,1017,1123,1253,1290,1291,1569,1996,2105,2121,2121,2472,2527,2538,3397,3503,3527],
+      [193,286,300,305,665,772,836,881,911,1113,1254,1542,1564,1567,2036,2111,2469,2527,2543,3397],
+      [0,22,227,250,567,580,627,755,836,874,913,1085,1272,1546,1552,1580,2074,2085,2335,2367,2468,2525,2537,3101,3116,3321,3587,3600],
+      [548,595,608,718,719,752,801,833,844,862,900,1058,1242,1574,2315,2356,2481,2522,2538,2554,2560,3089,3121,3127,3197,3302],
+      [545,604,614,713,722,748,782,834,844,861,899,993,1009,1041,1249,1554,1571,1577,2325,2354,2488,2528,2548,2557,2589,2597,2609,3089,3192,3281],
+      [551,621,630,656,672,677,699,703,717,740,743,748,792,823,840,876,904,938,946,991,1000,1037,1248,1572,2327,2363,2494,2513,2606,3087],
+      [558,644,732,752,788,829,841,889,915,938,961,981,991,1024,1241,1593,2341,2372,2605,2934,2938,2988,3032,3072,3202,3234],
+      [554,627,854,876,1234,1588,2345,2382,2666,2901],
+      [661,694,842,860,887,996,1227,1600,2359,2398,2664,2912,3187,3196,3294,3296],
+      [624,741,791,820,836,860,873,1000,1214,1604,2366,2418,2689,2938,3170,3248,3262,3287],
+      [632,681,703,721,725,741,775,823,871,899,1197,1602,2394,2458,2731,2940,3175,3228],
+      [580,623,697,716,794,819,838,891,905,1009,1100,1588,2448,2488,2808,2872,2873,2920],
+      [596,637,832,852,916,1003,1094,1613,1948,1973,2816,2851],
+      [666,698,837,860,919,940,947,1019,1086,1603,1946,1979,2008,2039],
+      [773,800,816,844,878,910,926,1040,1068,1603,1925,1988,2013,2030,2800,2850],
+      [747,784,861,925,939,1040,1105,1605,1912,2012,2764,2799,2808,2845],
+      [846,936,943,1063,1144,1613,1906,1991,2013,2055,2732,2801],
+      [834,925,932,1094,1121,1622,1979,2072,2272,2282,2726,2794],
+      [842,891,914,1110,1138,1644,2260,2284,2290,2315,2725,2780],
+      [896,1137,1175,1571,1578,1678],
+      [885,1153,1185,1269,1270,1339,1344,1542,1559,1575,1641,1644],
+      [939,961,971,1181,1332,1581],
+      [1002,1041,1049,1117,1359,1562],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      []
+    ];
+    const canvas = document.querySelector("#globe");
+    const control = document.querySelector("#motion");
+    const ctx = canvas.getContext("2d");
+    if (ctx) initGlobe();
+
+    function initGlobe() {
+      const rad = Math.PI / 180;
+      const tau = Math.PI * 2;
+      const reduce = matchMedia("(prefers-reduced-motion: reduce)");
+      const economy = navigator.connection?.saveData;
+      let lowMotion = reduce.matches;
+      let playing = !lowMotion && !economy;
+      let seed = 498;
+      function random() {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed / 4294967296;
+      }
+      function xyz(lon, lat, scale = 1) {
+        const y = lat * rad, x = lon * rad;
+        const r = Math.cos(y) * scale;
+        return [r * Math.sin(x), Math.sin(y) * scale, r * Math.cos(x)];
+      }
+
+      const colors = ["#0d559f", "#137add", "#188afc", "#29acff", "#5ac6ff", "#9bdeff"];
+      const dots = colors.map(() => []);
+      const glints = [];
+      land.forEach((ends, i) => {
+        const lat = (i + .5) * .6 - 90;
+        const gap = .67 / Math.cos(lat * rad);
+        for (let j = 0; j < ends.length; j += 2) {
+          const from = ends[j] / 10 - 180, to = ends[j + 1] / 10 - 180;
+          for (let lon = from; lon <= to; lon += gap) {
+            const coast = lon === from || lon + gap > to;
+            const point = xyz(lon + (random() - .5) * .18, lat + (random() - .5) * .15);
+            const shade = coast ? 3 + Math.floor(3 * random()) : Math.floor(random() ** 2 * 5);
+            dots[shade].push(...point);
+            if (random() < (coast ? .22 : .015)) glints.push(point);
+          }
+        }
+      });
+      const grid = [];
+      for (let i = -75; i <= 75; i += 15) {
+        grid.push(Array.from({length:181}, (_, j) => xyz(j * 2, i)));
+      }
+      for (let i = 0; i < 360; i += 15) {
+        grid.push(Array.from({length:91}, (_, j) => xyz(i, j * 2 - 90)));
+      }
+
+      // The routes illustrate connectivity. They do not represent deployed servers.
+      const hubs = [
+        [121,31],[139,36],[104,1],[77,28],[151,-34],[37,56],[30,-1],[18,-34],
+        [0,52],[-74,41],[-122,38],[-99,19],[-47,-23],[-158,21],[55,25],
+        [147,-7],[83,55],[-70,-33],[-123,49],[12,42],[-22,64],[114,22]
+      ].map(([x,y]) => xyz(x,y));
+      const routes = [
+        [0,1],[0,3],[0,2],[0,5],[0,16],[0,10],[0,4],[1,15],[1,13],[2,3],[2,15],
+        [3,6],[3,14],[4,15],[5,8],[5,14],[6,7],[6,19],[7,12],[8,9],[9,10],
+        [9,11],[9,12],[10,13],[11,17],[12,17],[13,18],[14,19],[16,20],[18,20],[21,4],[21,1]
+      ].map(([a,b], i) => {
+        const u = hubs[a], v = hubs[b];
+        const chord = Math.hypot(...u.map((n,k) => n-v[k]));
+        const arc = Array.from({length:81}, (_, k) => {
+          const t = k / 80;
+          const p = u.map((n,j) => n * (1-t) + v[j] * t);
+          p[1] += Math.sin(Math.PI*t) * chord * (i%2 ? .12 : -.17);
+          const r = (1 + Math.sin(Math.PI*t) * (.06 + chord*.11)) / Math.hypot(...p);
+          return p.map(n => n * r);
+        });
+        return {arc, phase: random(), rate: .12 + random()*.17, mint: i%3 !== 1};
+      });
+
+      // Perspective projection, including hiding the rear portions of elevated paths.
+      const eye = 8, focal = Math.sqrt(eye * eye - 1);
+      let yaw = -112 * rad, tilt = 23 * rad, clock = 0;
+      let targetYaw = yaw, targetTilt = tilt;
+      let radius, cx, cy, ratio, width, height, sx, cxr, sy, cyr;
+      function project([x,y,z]) {
+        const depth = z*cxr - x*sx;
+        const h = y*sy + depth*cyr;
+        const scale = focal / (eye-h);
+        const px = (x*cxr+z*sx)*scale, py = (depth*sy-y*cyr)*scale;
+        if (h < 1/eye && px*px+py*py < 1) return null;
+        return [px, py, scale];
+      }
+
+      function radial(x, y, size, stops) {
+        const gradient = ctx.createRadialGradient(x,y,0,x,y,size);
+        for (const [offset, color] of stops) gradient.addColorStop(offset,color);
+        ctx.fillStyle = gradient;
+        ctx.fillRect(x-size,y-size,2*size,2*size);
+      }
+      function path(points, color, line) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = line / radius;
+        ctx.beginPath();
+        let connected = false;
+        for (const p of points) {
+          if (!p) { connected = false; continue; }
+          if (connected) ctx.lineTo(p[0],p[1]);
+          else ctx.moveTo(p[0],p[1]);
+          connected = true;
+        }
+        ctx.stroke();
+      }
+      function light(p, mint, size) {
+        if (!p) return;
+        const [x,y,scale] = p, d = size * scale;
+        const color = mint ? "#38ffcb" : "#0daaff";
+        radial(x,y,d*8,[[0,color],[.18,color+"88"],[.42,color+"3c"],[1,color+"00"]]);
+        ctx.fillStyle = "#efffff";
+        ctx.beginPath();
+        ctx.arc(x,y,d,0,tau);
+        ctx.fill();
+      }
+      const backdrop = document.createElement("canvas");
+      function atmosphere() {
+        // These layers depend on camera size only, so build them once per resize.
+        ctx.clearRect(0,0,canvas.width,canvas.height);
+        ctx.save();
+        ctx.translate(cx,cy);
+        ctx.scale(radius,radius);
+        radial(0,0,1.4,[[0,"#030f20"],[.5,"#020c1a"],[.63,"#031f3d"],[.693,"#044f86"],[.711,"#21bdff"],[.714,"#50cfff"],[.72,"#0e81ee99"],[.74,"#0074dd52"],[.82,"#006ccc20"],[1,"#0052ae00"]]);
+        ctx.globalCompositeOperation = "lighter";
+        radial(.54,-.84,.46,[[0,"#98ffff"],[.06,"#35c4ffcc"],[.25,"#007fff66"],[1,"#0063f000"]]);
+        radial(-.96,.2,.42,[[0,"#006fee6a"],[1,"#0063f000"]]);
+        radial(.1,.98,.3,[[0,"#00c8ffaa"],[.2,"#007aff66"],[1,"#005bce00"]]);
+        seed = 215;
+        for (let i = 0; i < 1600; i++) {
+          const a = random() * tau;
+          const distance = .995 + random() ** 2 * .26;
+          const size = .002 + random() ** 4 * .004;
+          ctx.fillStyle = i % 6 ? "#048cff59" : "#5ad8ffbb";
+          ctx.fillRect(Math.sin(a)*distance,Math.cos(a)*distance,size,size);
+        }
+        ctx.restore();
+        backdrop.width = canvas.width;
+        backdrop.height = canvas.height;
+        backdrop.getContext("2d").drawImage(canvas,0,0);
+      }
+
+      function draw() {
+        sx = Math.sin(yaw); cxr = Math.cos(yaw);
+        sy = Math.sin(tilt); cyr = Math.cos(tilt);
+        ctx.clearRect(0,0,canvas.width,canvas.height);
+        ctx.drawImage(backdrop,0,0);
+        ctx.save();
+        ctx.translate(cx,cy);
+        ctx.scale(radius,radius);
+        ctx.globalCompositeOperation = "lighter";
+        for (const line of grid) path(line.map(project), "#1b85df50", .66*ratio);
+        // Flat batches for thousands of points keep the per-frame loop allocation-free.
+        dots.forEach((set, shade) => {
+          ctx.fillStyle = colors[shade];
+          const base = .0034 + shade*.0006;
+          for (let i = 0; i < set.length; i+=3) {
+            const x = set[i], y = set[i+1], z = set[i+2];
+            const depth = z*cxr - x*sx;
+            const h = y*sy + depth*cyr;
+            if (h < 1/eye) continue;
+            const scale = focal / (eye-h);
+            const d = base*scale;
+            const px = (x*cxr+z*sx)*scale - d/2;
+            const py = (depth*sy-y*cyr)*scale - d/2;
+            ctx.fillRect(px,py,d,d);
+          }
+        });
+        for (const point of glints) {
+          const p = project(point);
+          if (!p) continue;
+          ctx.fillStyle = "#1594ff44";
+          ctx.fillRect(p[0]-.005,p[1]-.005,.01,.01);
+          ctx.fillStyle = "#a8e5ffdd";
+          ctx.fillRect(p[0]-.002,p[1]-.002,.004,.004);
+        }
+
+        for (const {arc, phase, rate, mint} of routes) {
+          const points = arc.map(project);
+          const color = mint ? "#65ffd2" : "#32befe";
+          path(points, color+"aa", .91*ratio);
+          const t = ((phase + clock*rate)%1)*80;
+          const head = Math.floor(t);
+          for (let k = 0; k < 4; k++) {
+            const end = head - k*4;
+            if (end <= 0) break;
+            path(points.slice(Math.max(0,end-4),end+1),color+["dc","93","62","3b"][k],1.55*ratio);
+          }
+          const a = points[head], b = points[head+1];
+          if (a && b) light(a.map((n,k) => n+(b[k]-n)*(t-head)),mint,.0046);
+        }
+        hubs.forEach((v,i) => light(project(v),i%3 !== 1,.0125 + .0017*Math.sin(clock*3+i)));
+        ctx.restore();
+      }
+
+      let visible = true, frame = 0, last = 0, drag;
+      const clamp = a => Math.min(1.15,Math.max(-1.15,a));
+      function tick(now) {
+        frame = 0;
+        if (!visible || document.hidden || document.querySelector("dialog[open]")) {
+          last = 0;
+          return;
+        }
+        const dt = last ? Math.min(.08,(now-last)/1000) : 1/60;
+        const moving = playing && !drag;
+        const rate = width < 560 || economy ? 24 : 36;
+        if (moving && last && dt < 1/rate) { wake(); return; }
+        last = now;
+        if (playing) clock += dt;
+        if (moving) targetYaw -= dt * .052;
+        const k = !playing || lowMotion ? 1 : 1-Math.exp(-dt*14);
+        yaw += (targetYaw-yaw)*k;
+        tilt += (targetTilt-tilt)*k;
+        draw();
+        if (playing || Math.abs(targetYaw-yaw) + Math.abs(targetTilt-tilt) > .0001) wake();
+        else last = 0;
+      }
+      function wake() {
+        if (!frame) frame = requestAnimationFrame(tick);
+      }
+      function resize() {
+        width = canvas.clientWidth;
+        height = canvas.clientHeight;
+        if (!width || !height) return;
+        ratio = Math.min(devicePixelRatio || 1, width < 540 ? 2 : 1.6, 1500/width);
+        canvas.width = Math.round(width * ratio);
+        canvas.height = Math.round(height * ratio);
+        radius = Math.min(canvas.width*.402,canvas.height*.413);
+        cx = canvas.width*.5;
+        cy = canvas.height*.5;
+        atmosphere();
+        draw();
+        canvas.parentElement.classList.add("ready");
+      }
+      function motion(value) {
+        playing = value;
+        if (!value) { targetYaw = yaw; targetTilt = tilt; }
+        control.setAttribute("aria-pressed", String(playing));
+        wake();
+      }
+      control.addEventListener("click", () => motion(!playing));
+      reduce.addEventListener("change", event => {
+        lowMotion = event.matches;
+        motion(!lowMotion && !economy);
+      });
+      canvas.addEventListener("pointerdown", e => {
+        if (!e.isPrimary || e.button !== 0) return;
+        canvas.setPointerCapture(e.pointerId);
+        drag = {id:e.pointerId, x:e.clientX, y:e.clientY, yaw, tilt};
+      });
+      canvas.addEventListener("pointermove", e => {
+        if (drag?.id !== e.pointerId) return;
+        targetYaw = drag.yaw + (e.clientX-drag.x)*ratio/radius;
+        targetTilt = clamp(drag.tilt + (e.clientY-drag.y)*ratio/radius);
+        wake();
+      });
+      canvas.addEventListener("lostpointercapture", () => { drag = null; wake(); });
+      canvas.addEventListener("keydown", e => {
+        switch (e.key) {
+          case "ArrowLeft": targetYaw -= .2; break;
+          case "ArrowRight": targetYaw += .2; break;
+          case "ArrowUp": targetTilt = clamp(targetTilt-.15); break;
+          case "ArrowDown": targetTilt = clamp(targetTilt+.15); break;
+          case "Home": targetYaw = -112*rad; targetTilt = 23*rad; break;
+          case " ": motion(!playing); break;
+          default: return;
+        }
+        e.preventDefault();
+        wake();
+      });
+      for (const dialog of document.querySelectorAll("dialog")) dialog.addEventListener("close", wake);
+      document.addEventListener("visibilitychange", () => { last = 0; wake(); });
+      new IntersectionObserver(([entry]) => {
+        visible = entry.isIntersecting;
+        wake();
+      }).observe(canvas);
+      new ResizeObserver(resize).observe(canvas);
+      resize();
+      motion(playing);
+    }
+  </script>
+</body>
+</html>
