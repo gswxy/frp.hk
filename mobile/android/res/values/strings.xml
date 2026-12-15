@@ -1,0 +1,18 @@
+<resources>
+<string name="scope">Connect to individual peers on your own mesh. Other traffic stays on your current network.</string>
+<string name="server">Server (host:port)</string>
+<string name="pin">Verified certificate fingerprint</string>
+<string name="token">One-time enrollment code</string>
+<string name="enroll">Enroll this device</string>
+<string name="connect">Get peer list</string>
+<string name="approve">Connect to these peers</string>
+<string name="stop">Disconnect</string>
+<string name="waiting">Waiting for mesh membership and peers. Check the server console.</string>
+<string name="failed">Could not connect. Check the server, fingerprint, and enrollment code.</string>
+<string name="changed">Session or peer list changed. Review the addresses and reconnect.</string>
+<string name="active">Connected to mesh</string>
+<string name="idle">Disconnected</string>
+<string name="pending">Connecting…</string>
+<string name="peers">Peer addresses</string>
+<string name="notice">Mesh connection</string>
+</resources>

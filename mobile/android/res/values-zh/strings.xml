@@ -1,0 +1,18 @@
+<resources>
+<string name="scope">仅连接你确认过的组网设备，其他流量继续走原网络。</string>
+<string name="server">服务端地址（主机名和端口）</string>
+<string name="pin">已核对的服务端证书指纹</string>
+<string name="token">一次性绑定码</string>
+<string name="enroll">绑定这台设备</string>
+<string name="connect">获取设备列表</string>
+<string name="approve">连接以下设备</string>
+<string name="stop">断开连接</string>
+<string name="waiting">等待加入组网和分配对端设备，请检查服务端控制台。</string>
+<string name="failed">连接失败，请检查服务端、指纹和绑定码。</string>
+<string name="changed">会话或设备列表已变更，请核对地址后重新连接。</string>
+<string name="active">已连接到虚拟网络</string>
+<string name="idle">未连接</string>
+<string name="pending">正在连接…</string>
+<string name="peers">对端地址</string>
+<string name="notice">虚拟网络连接</string>
+</resources>

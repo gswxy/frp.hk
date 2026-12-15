@@ -1,0 +1,71 @@
+name: FRPHK
+options:
+  deploymentTarget:
+    iOS: "16.0"
+  developmentLanguage: en
+settings:
+  base:
+    FRPHK_APP_ID: com.example.frphk
+    FRPHK_GROUP: group.$(FRPHK_APP_ID)
+    CODE_SIGN_ENTITLEMENTS: Network.entitlements
+    SWIFT_OBJC_BRIDGING_HEADER: Shared/CoreBridge.h
+    SWIFT_VERSION: "5.0"
+    SUPPORTED_PLATFORMS: iphoneos
+    SUPPORTS_MACCATALYST: NO
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    OTHER_LDFLAGS: "$(inherited) -ObjC"
+targets:
+  FRPHK:
+    type: application
+    platform: iOS
+    sources: [App, Shared]
+    dependencies:
+      - target: Tunnel
+        embed: true
+      - sdk: NetworkExtension.framework
+      - framework: Generated/Core.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(FRPHK_APP_ID)
+    info:
+      path: Generated/App-Info.plist
+      properties:
+        CFBundleDisplayName: FRP.HK
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        MeshGroup: $(FRPHK_GROUP)
+        UILaunchScreen: {}
+        NSLocalNetworkUsageDescription: Connect to the FRP.HK server you select on your network.
+  Tunnel:
+    type: app-extension
+    platform: iOS
+    sources: [Tunnel, Shared]
+    dependencies:
+      - sdk: NetworkExtension.framework
+      - framework: Generated/Core.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(FRPHK_APP_ID).Tunnel
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    info:
+      path: Generated/Tunnel-Info.plist
+      properties:
+        CFBundleDisplayName: FRP.HK Tunnel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        MeshGroup: $(FRPHK_GROUP)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+schemes:
+  FRPHK:
+    build:
+      targets:
+        FRPHK: all
+    run:
+      config: Debug

@@ -1,0 +1,6 @@
+/Generated/
+/FRPHK.xcodeproj/
+/build/
+*.mobileprovision
+*.p12
+*.ipa
